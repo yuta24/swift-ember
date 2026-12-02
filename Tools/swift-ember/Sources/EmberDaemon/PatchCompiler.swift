@@ -6,6 +6,9 @@ import EmberCore
 public struct PatchCompiler: Sendable {
     public let context: BuildContext
     public let workDirectory: URL
+    /// Maps that resolved a missing module, so the next save does not search
+    /// DerivedData and every local package again.
+    private let moduleMaps = ModuleMapCache()
 
     public init(context: BuildContext, workDirectory: URL) {
         self.context = context
@@ -100,6 +103,7 @@ public struct PatchCompiler: Sendable {
                 objectURLs.append(object)
                 try compile(frontendArguments(
                     sources: urls, object: object, name: unitName, flags: unit.flags),
+                    module: unit.module,
                     subject: unit.sources.count == 1
                         ? "\(unit.module): \(urls[0].lastPathComponent)"
                         : "\(unit.module): \(unit.sources.count) generated sources")
@@ -135,77 +139,317 @@ public struct PatchCompiler: Sendable {
     }
 
     /// A local Swift package can expose a Swift module whose transitive graph
-    /// contains a Clang target. Xcode passes that target's generated module map
-    /// to the package compile, but `-showBuildSettings` for the application
-    /// does not report it. Resolve only the module the compiler asks for and
-    /// retry; adding every map in DerivedData can introduce duplicate modules.
-    private func compile(_ initialArguments: [String], subject: String) throws {
+    /// contains a Clang target. Xcode passes that target's module map to the
+    /// compile, but `-showBuildSettings` for the application does not report
+    /// it. Resolve only the modules the compiler asks for and retry; adding
+    /// every map in DerivedData can introduce duplicate modules.
+    private func compile(_ initialArguments: [String], module unit: String, subject: String) throws {
         var arguments = initialArguments
-        var recovered: Set<String> = []
+        var added: [String: URL] = [:]
+        var searched: [String: ModuleMapSearch] = [:]
 
         while true {
             let result = try Subprocess.run(context.swiftCompilerPath, arguments: arguments)
             if result.exitCode == 0 {
+                for (module, map) in added { moduleMaps.store(map, for: module, importedBy: unit) }
                 return
             }
 
-            if let module = Self.missingRequiredModule(in: result.combinedOutput),
-               recovered.insert(module).inserted,
-               let map = moduleMap(named: module) {
-                arguments += ["-Xcc", "-fmodule-map-file=\(map.path)"]
-                continue
+            var progressed = false
+            for module in Self.missingRequiredModules(in: result.combinedOutput) where searched[module] == nil {
+                let search = moduleMap(named: module, importedBy: unit)
+                searched[module] = search
+                if case .found(let map) = search {
+                    added[module] = map
+                    arguments += ["-Xcc", "-fmodule-map-file=\(map.path)"]
+                    progressed = true
+                }
             }
+            if progressed { continue }
 
             if let explanation = Self.explain(result.combinedOutput) {
                 throw EmberError(stage: .compile, subject: subject,
                                   reason: explanation, recovery: .rebuild)
             }
+            let output = trim(result.combinedOutput)
+            if let setup = Self.explainSetup(result.combinedOutput, searched: searched) {
+                throw EmberError(stage: .compile, subject: subject,
+                                  reason: output + "\n\n" + setup, recovery: .configure)
+            }
             throw EmberError(stage: .compile, subject: subject,
-                              reason: trim(result.combinedOutput), recovery: .editAndRetry)
+                              reason: output, recovery: .editAndRetry)
         }
     }
 
+    /// The modules named by "missing required module 'X'" and by its plural
+    /// form, "missing required modules: 'X', 'Y'", in error lines only.
+    static func missingRequiredModules(in output: String) -> [String] {
+        var modules: [String] = []
+        for message in errorMessages(in: output) {
+            let list: Substring
+            if message.hasPrefix("missing required module '") {
+                list = message.dropFirst("missing required module ".count)
+            } else if message.hasPrefix("missing required modules: ") {
+                list = message.dropFirst("missing required modules: ".count)
+            } else {
+                continue
+            }
+            for name in list.split(separator: "'", omittingEmptySubsequences: false).enumerated() where name.offset % 2 == 1 {
+                let module = String(name.element)
+                if !module.isEmpty, !modules.contains(module) { modules.append(module) }
+            }
+        }
+        return modules
+    }
+
+    /// The single-module form, kept for callers that need only the first.
     static func missingRequiredModule(in output: String) -> String? {
-        let prefix = "missing required module '"
-        guard let start = output.range(of: prefix)?.upperBound,
-              let end = output[start...].firstIndex(of: "'") else { return nil }
-        return String(output[start..<end])
+        missingRequiredModules(in: output).first
     }
 
-    private func moduleMap(named module: String) -> URL? {
-        let marker = "/Build/"
-        guard let boundary = context.linkTarget.range(of: marker) else { return nil }
-        let derivedData = URL(fileURLWithPath: String(context.linkTarget[..<boundary.lowerBound]))
-        let roots = [
-            derivedData.appendingPathComponent("SourcePackages/checkouts", isDirectory: true),
-            derivedData.appendingPathComponent("Build/Intermediates.noindex/GeneratedModuleMaps-\(context.sdkName)",
-                                               isDirectory: true),
-            derivedData.appendingPathComponent("Build/Intermediates.noindex/GeneratedModuleMaps",
-                                               isDirectory: true),
-        ]
+    enum ModuleMapSearch: Equatable, Sendable {
+        case found(URL)
+        /// More than one map declares the module and nothing says which one
+        /// the build used. Choosing would risk a patch reading other headers.
+        case ambiguous([URL])
+        case notFound
+    }
 
-        for root in roots {
-            guard let files = FileManager.default.enumerator(
-                at: root, includingPropertiesForKeys: [.isRegularFileKey],
-                options: [.skipsHiddenFiles, .skipsPackageDescendants]) else { continue }
-            for case let url as URL in files where url.pathExtension == "modulemap" {
-                if url.deletingPathExtension().lastPathComponent == module { return url }
-                guard let source = try? String(contentsOf: url, encoding: .utf8),
-                      Self.moduleMap(source, declares: module) else { continue }
-                return url
+    private func moduleMap(named module: String, importedBy unit: String) -> ModuleMapSearch {
+        if let cached = moduleMaps.map(for: module, importedBy: unit) {
+            if Self.moduleMapFile(cached, declares: module) { return .found(cached) }
+            moduleMaps.remove(module, importedBy: unit)
+        }
+        // The configuration directory, such as `Debug-iphonesimulator`, is
+        // the parent of the app target's TARGET_TEMP_DIR and is shared by
+        // every target of the same build.
+        let configuration = context.xcodeSourceTargets?
+            .first { $0.module == context.moduleName }
+            .map { URL(fileURLWithPath: $0.directory).deletingLastPathComponent().lastPathComponent }
+        return Self.moduleMap(named: module, importedBy: unit, linkTarget: context.linkTarget,
+                              configuration: configuration, sdkName: context.sdkName,
+                              architecture: context.targetTriple.split(separator: "-").first.map(String.init),
+                              localPackages: context.localPackageDirectories)
+    }
+
+    /// Where a Clang module's map can be, most authoritative first.
+    ///
+    /// 1. The explicit-module dependency graph Xcode wrote for the module
+    ///    being patched, in the same configuration, SDK and architecture. It
+    ///    names the map that compile actually used. Graphs of other targets,
+    ///    configurations or slices are not looked at: they may name another
+    ///    map of the same name.
+    /// 2. Remote package checkouts, then the maps SwiftPM generates.
+    /// 3. The sources of the local packages the project references, where a
+    ///    C target can keep its own `module.modulemap`.
+    ///
+    /// A map counts only if it declares the module, outside comments; a file
+    /// name proves nothing. The first place with any candidate decides, and
+    /// two different candidates there are reported rather than guessed.
+    static func moduleMap(named module: String, importedBy unit: String, linkTarget: String,
+                          configuration: String?, sdkName: String, architecture: String?,
+                          localPackages: [String]) -> ModuleMapSearch {
+        var tiers: [[URL]] = []
+        if let boundary = linkTarget.range(of: "/Build/") {
+            let derivedData = URL(fileURLWithPath: String(linkTarget[..<boundary.lowerBound]))
+            let intermediates = derivedData.appendingPathComponent("Build/Intermediates.noindex", isDirectory: true)
+            if let configuration, let architecture {
+                let recorded = dependencyGraphModuleMaps(named: module, importedBy: unit,
+                                                         intermediates: intermediates,
+                                                         configuration: configuration,
+                                                         architecture: architecture)
+                if let decided = decide(recorded) { return decided }
+            }
+            tiers += [
+                [derivedData.appendingPathComponent("SourcePackages/checkouts", isDirectory: true)],
+                [intermediates.appendingPathComponent("GeneratedModuleMaps-\(sdkName)", isDirectory: true)],
+                [intermediates.appendingPathComponent("GeneratedModuleMaps", isDirectory: true)],
+            ]
+        }
+        tiers.append(localPackages.map { URL(fileURLWithPath: $0, isDirectory: true) })
+
+        for roots in tiers {
+            var candidates: [URL] = []
+            for root in roots {
+                guard let files = FileManager.default.enumerator(
+                    at: root, includingPropertiesForKeys: [.isRegularFileKey],
+                    options: [.skipsHiddenFiles, .skipsPackageDescendants]) else { continue }
+                for case let url as URL in files
+                where url.pathExtension == "modulemap" && moduleMapFile(url, declares: module) {
+                    candidates.append(URL(fileURLWithPath: XcodeProject.lexicallyNormalized(url.path)))
+                }
+            }
+            if let decided = decide(candidates) { return decided }
+        }
+        return .notFound
+    }
+
+    private static func decide(_ candidates: [URL]) -> ModuleMapSearch? {
+        var distinct: [URL] = []
+        for url in candidates where !distinct.contains(url) { distinct.append(url) }
+        switch distinct.count {
+        case 0: return nil
+        case 1: return .found(distinct[0])
+        default: return .ambiguous(distinct.sorted { $0.path < $1.path })
+        }
+    }
+
+    /// Reads `<Intermediates>/<Project>.build/<configuration>/<Target>.build/
+    /// Objects-normal/<architecture>/<unit>-dependencies-<n>.json`, which an
+    /// explicit module build writes for every Swift target, and returns each
+    /// `clangModuleMapPath` recorded for the module that still exists and
+    /// declares it.
+    static func dependencyGraphModuleMaps(named module: String, importedBy unit: String,
+                                          intermediates: URL, configuration: String,
+                                          architecture: String) -> [URL] {
+        struct Entry: Decodable {
+            let moduleName: String?
+            let clangModuleMapPath: String?
+        }
+        let manager = FileManager.default
+        func children(_ url: URL) -> [URL] {
+            (try? manager.contentsOfDirectory(at: url, includingPropertiesForKeys: nil,
+                                              options: [.skipsHiddenFiles])) ?? []
+        }
+
+        var maps: [URL] = []
+        let prefix = "\(unit)-dependencies-"
+        for project in children(intermediates) where project.pathExtension == "build" {
+            let configurationDirectory = project.appendingPathComponent(configuration, isDirectory: true)
+            for target in children(configurationDirectory) where target.pathExtension == "build" {
+                let objects = target.appendingPathComponent("Objects-normal", isDirectory: true)
+                    .appendingPathComponent(architecture, isDirectory: true)
+                for file in children(objects)
+                where file.pathExtension == "json" && file.lastPathComponent.hasPrefix(prefix) {
+                    guard let data = try? Data(contentsOf: file),
+                          let entries = try? JSONDecoder().decode([Entry].self, from: data) else { continue }
+                    for entry in entries where entry.moduleName == module {
+                        guard let path = entry.clangModuleMapPath, path.hasPrefix("/") else { continue }
+                        let url = URL(fileURLWithPath: XcodeProject.lexicallyNormalized(path))
+                        if moduleMapFile(url, declares: module) { maps.append(url) }
+                    }
+                }
             }
         }
-        return nil
+        return maps
     }
 
+    static func moduleMapFile(_ url: URL, declares module: String) -> Bool {
+        guard let source = try? String(contentsOf: url, encoding: .utf8) else { return false }
+        return moduleMap(source, declares: module)
+    }
+
+    /// Whether a module map declares `module` at its top level:
+    /// `[explicit] [framework] module Name`, or `extern module Name "..."`.
+    /// Comments are not declarations, and a submodule of another module is
+    /// not the module itself.
     static func moduleMap(_ source: String, declares module: String) -> Bool {
-        source.split(separator: "\n").contains { line in
-            let words = line.split { $0.isWhitespace || $0 == "{" || $0 == "[" }
-            guard let marker = words.firstIndex(of: "module"), marker + 1 < words.count else {
-                return false
+        let tokens = moduleMapTokens(source)
+        var depth = 0
+        for (index, token) in tokens.enumerated() {
+            switch token {
+            case "{": depth += 1
+            case "}": depth = max(0, depth - 1)
+            case "module" where depth == 0 && index + 1 < tokens.count:
+                if tokens[index + 1] == module { return true }
+            default: break
             }
-            return words[marker + 1] == Substring(module)
         }
+        return false
+    }
+
+    /// Splits a module map into words, braces and brackets, dropping `//` and
+    /// `/* */` comments and keeping string literals whole.
+    private static func moduleMapTokens(_ source: String) -> [String] {
+        var tokens: [String] = []
+        var current = ""
+        let scalars = Array(source.unicodeScalars)
+        var index = 0
+        func flush() {
+            if !current.isEmpty { tokens.append(current); current = "" }
+        }
+        while index < scalars.count {
+            let scalar = scalars[index]
+            let next = index + 1 < scalars.count ? scalars[index + 1] : nil
+            if scalar == "/" && next == "/" {
+                flush()
+                while index < scalars.count && scalars[index] != "\n" { index += 1 }
+                continue
+            }
+            if scalar == "/" && next == "*" {
+                flush()
+                index += 2
+                while index + 1 < scalars.count && !(scalars[index] == "*" && scalars[index + 1] == "/") {
+                    index += 1
+                }
+                index += 2
+                continue
+            }
+            if scalar == "\"" {
+                flush()
+                var literal = "\""
+                index += 1
+                while index < scalars.count && scalars[index] != "\"" {
+                    if scalars[index] == "\\", index + 1 < scalars.count {
+                        literal.unicodeScalars.append(scalars[index])
+                        index += 1
+                    }
+                    literal.unicodeScalars.append(scalars[index])
+                    index += 1
+                }
+                tokens.append(literal + "\"")
+                index += 1
+                continue
+            }
+            if CharacterSet.whitespacesAndNewlines.contains(scalar) {
+                flush()
+            } else if "{}[],".unicodeScalars.contains(scalar) {
+                flush()
+                tokens.append(String(scalar))
+            } else {
+                current.unicodeScalars.append(scalar)
+            }
+            index += 1
+        }
+        flush()
+        return tokens
+    }
+
+    /// Header maps in `flags` that were not written are dropped here, at
+    /// compile time, so a map the build wrote after the watcher started is
+    /// still used and one that is gone is not passed. Swift Build names the
+    /// all-targets map `-all-non-framework-target-headers` when the target
+    /// uses its product-headers VFS and `-all-target-headers` when it does
+    /// not; the second stands in when only it exists.
+    static func resolvingHeaderMaps(_ flags: [String],
+                                    fileExists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) })
+        -> [String] {
+        var result: [String] = []
+        var index = 0
+        while index < flags.count {
+            if index + 3 < flags.count, flags[index] == "-Xcc", flags[index + 1] == "-iquote",
+               flags[index + 2] == "-Xcc", flags[index + 3].hasSuffix(".hmap") {
+                if fileExists(flags[index + 3]) { result += flags[index...(index + 3)] }
+                index += 4
+                continue
+            }
+            if index + 1 < flags.count, flags[index] == "-Xcc", flags[index + 1].hasPrefix("-I"),
+               flags[index + 1].hasSuffix(".hmap") {
+                let path = String(flags[index + 1].dropFirst(2))
+                let allTargets = "-all-non-framework-target-headers.hmap"
+                if fileExists(path) {
+                    result += ["-Xcc", "-I" + path]
+                } else if path.hasSuffix(allTargets) {
+                    let fallback = String(path.dropLast(allTargets.count)) + "-all-target-headers.hmap"
+                    if fileExists(fallback) { result += ["-Xcc", "-I" + fallback] }
+                }
+                index += 2
+                continue
+            }
+            result.append(flags[index])
+            index += 1
+        }
+        return result
     }
 
     private var common: [String] {
@@ -224,7 +468,7 @@ public struct PatchCompiler: Sendable {
         let wholeModule = sources.count > 1 ? ["-whole-module-optimization"] : []
         return common + wholeModule + ["-parse-as-library", "-c", "-o", object.path,
                                        "-module-name", name]
-            + flags + sources.map(\.path)
+            + Self.resolvingHeaderMaps(flags) + sources.map(\.path)
     }
 
     private func linkArguments(objects: [URL], image: URL, name: String) -> [String] {
@@ -273,10 +517,115 @@ public struct PatchCompiler: Sendable {
         ].joined(separator: "\n")
     }
 
+    static let issueURL = "https://github.com/yuta24/swift-ember/issues"
+
+    /// Diagnostics that come from the module's C side rather than from the
+    /// patched source.
+    ///
+    /// They used to be reported as "fix the source and save again", which no
+    /// edit can satisfy: the generated patch only imports the module, and the
+    /// header or module map it cannot find belongs to the project. Only error
+    /// lines are read -- not warnings, notes, or the source lines a diagnostic
+    /// quotes, which can contain any text a developer typed. Returns nil for
+    /// everything else, which stays the developer's to fix.
+    static func explainSetup(_ output: String, searched: [String: ModuleMapSearch] = [:]) -> String? {
+        let messages = errorMessages(in: output)
+        let header = messages.lazy.compactMap(missingHeader(inMessage:)).first
+        let bridgingHeader = messages.contains { $0.hasPrefix("failed to import bridging header") }
+        if header != nil || bridgingHeader {
+            let what = if let header {
+                "the C header '\(header)'"
+            } else {
+                "the module's bridging header"
+            }
+            return [
+                "The patch imports this module, and the compiler could not read \(what) with the settings swift-ember passed on. Editing the source will not fix this.",
+                "",
+                "swift-ember passes HEADER_SEARCH_PATHS, USER_HEADER_SEARCH_PATHS, GCC_PREPROCESSOR_DEFINITIONS and the target's header maps from the Debug configuration. If the header is found only some other way -- another target's headers, a framework's headers through Xcode's VFS overlay, or a package's include directory -- swift-ember does not know about it yet.",
+                "",
+                "Please report this at \(issueURL) with the error above and the directory the missing header lives in.",
+            ].joined(separator: "\n")
+        }
+
+        let modules = missingRequiredModules(in: output)
+        guard !modules.isEmpty else { return nil }
+        let details = modules.map { module -> String in
+            switch searched[module] {
+            case .found(let map):
+                return "'\(module)': passing its module map (\(map.path)) did not resolve it."
+            case .ambiguous(let maps):
+                return "'\(module)': more than one module map declares it, and nothing recorded which one the build used:\n"
+                    + maps.map { "    \($0.path)" }.joined(separator: "\n")
+            case .notFound, nil:
+                return "'\(module)': no module map declaring it was found in the explicit-module dependency graph of this target, in SourcePackages/checkouts, in GeneratedModuleMaps, or in the local packages the project references."
+            }
+        }
+        let names = modules.map { "'\($0)'" }.joined(separator: ", ")
+        let lines = [
+            "The patch imports a module that depends on the Clang module\(modules.count == 1 ? "" : "s") \(names). Editing the source will not fix this.",
+            "",
+        ] + details + [
+            "",
+            "Please report this at \(issueURL) with the error above and the path of the module.modulemap that declares \(names).",
+        ]
+        return lines.joined(separator: "\n")
+    }
+
+    /// The message of every error line: `path:line:col: error: <message>`,
+    /// `<unknown>:0: error: <message>`, `error: <message>`, and their `fatal
+    /// error` forms. A quoted source line (`3 | ...`) and the indented
+    /// markers under it are skipped even when their text looks like one.
+    static func errorMessages(in output: String) -> [String] {
+        var messages: [String] = []
+        for rawLine in output.split(separator: "\n", omittingEmptySubsequences: true) {
+            let line = rawLine.hasSuffix("\r") ? rawLine.dropLast() : rawLine
+            guard let first = line.first, !first.isWhitespace, first != "|" else { continue }
+            if line.range(of: #"^\d+\s*\|"#, options: .regularExpression) != nil { continue }
+            for marker in ["error: ", "fatal error: "] where line.hasPrefix(marker) {
+                messages.append(String(line.dropFirst(marker.count)))
+            }
+            for marker in [": error: ", ": fatal error: "] {
+                guard let range = line.range(of: marker) else { continue }
+                // The location before it ends in a line or column number.
+                let location = line[..<range.lowerBound]
+                guard let last = location.split(separator: ":").last,
+                      !last.isEmpty, last.allSatisfy(\.isNumber) else { continue }
+                messages.append(String(line[range.upperBound...]))
+                break
+            }
+        }
+        return messages
+    }
+
+    /// The name in clang's "'Name.h' file not found", read from error lines.
+    static func missingHeader(in output: String) -> String? {
+        errorMessages(in: output).lazy.compactMap(missingHeader(inMessage:)).first
+    }
+
+    private static func missingHeader(inMessage message: String) -> String? {
+        let suffix = "' file not found"
+        guard message.hasPrefix("'"), message.hasSuffix(suffix), message.count > suffix.count + 1 else { return nil }
+        return String(message.dropFirst().dropLast(suffix.count))
+    }
+
     private func trim(_ output: String) -> String {
         let lines = output.split(separator: "\n").filter { !$0.hasPrefix("clang: warning") }
         return lines.prefix(12).joined(separator: "\n")
     }
+}
+
+/// Module maps that let a patch of one module compile, keyed by that module
+/// and the Clang module it was missing.
+private final class ModuleMapCache: @unchecked Sendable {
+    private let lock = NSLock()
+    private var maps: [String: URL] = [:]
+
+    private func key(_ module: String, _ unit: String) -> String { unit + "\u{0}" + module }
+    func map(for module: String, importedBy unit: String) -> URL? { lock.withLock { maps[key(module, unit)] } }
+    func store(_ map: URL, for module: String, importedBy unit: String) {
+        lock.withLock { maps[key(module, unit)] = map }
+    }
+    func remove(_ module: String, importedBy unit: String) { lock.withLock { maps[key(module, unit)] = nil } }
 }
 
 /// Somewhere for two concurrent readers to put what they read.
@@ -319,7 +668,13 @@ package enum Subprocess {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
-        process.environment = environment
+        // Only when the caller asks. Assigning nil here measured differently
+        // from leaving it alone: a child `xcrun` then ignored the parent's
+        // DEVELOPER_DIR and picked the system default Xcode, so a watcher
+        // started under one Xcode resolved its compiler and settings from
+        // another, and every patch failed with "module compiled with Swift
+        // 6.2.3 cannot be imported by the Swift 6.4.2 compiler".
+        if let environment { process.environment = environment }
         let out = Pipe()
         let err = Pipe()
         process.standardOutput = out

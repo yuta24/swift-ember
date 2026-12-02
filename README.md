@@ -211,6 +211,23 @@ compilation so a patched body takes the same branch.
 Configure each local Swift package you want to reload separately. Xcode does
 not pass the app target's flags to package targets. See
 [Making a Swift package patchable](integrations/xcode/Package.md).
+
+A target that mixes in Objective-C, or imports C through a local package,
+usually needs nothing extra. A patch imports the module, and with it the
+bridging header and any C modules, so swift-ember passes the target's header
+maps, `HEADER_SEARCH_PATHS`, `USER_HEADER_SEARCH_PATHS` and
+`GCC_PREPROCESSOR_DEFINITIONS` to the patch's Clang importer, and finds a local
+package's own `module.modulemap` when a patch asks for it. Not covered yet:
+headers that are visible only through Xcode's framework-headers VFS overlay,
+local packages added to a workspace but not to the project, and the settings
+of a framework target when the watcher is started from the Scheme's Build
+post-action (its patches are refused rather than compiled with the app's
+settings). When a header or module map is not found, `watch` reports it as a
+configuration problem rather than a source error; please report it.
+[`examples/MixedApp`](examples/MixedApp/README.md) is the project this is
+checked against. To turn off regex literals in a Swift 5 target, set
+`SWIFT_ENABLE_BARE_SLASH_REGEX = NO` rather than an empty value, which looks
+the same as unset from outside Xcode.
 Keep these settings out of Release and check the shipping build with
 [`swift-ember doctor --release`](#checking-a-shipping-build).
 
@@ -701,6 +718,7 @@ fixtures/              52 cases pinning what Swift dynamic replacement does,
 examples/CounterApp    a Simulator app built by script, flags in plain sight
 examples/XcodeApp      the same thing as a real .xcodeproj, in SwiftUI
 examples/UIKitApp      storyboards, a navigation controller, a table view
+examples/MixedApp      Objective-C, C headers, and a local package's C module
 DESIGN.md              architecture and the measurements behind it
 PRD.md                 scope, tiers, milestones
 ```

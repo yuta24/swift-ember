@@ -384,9 +384,18 @@ a review measured three ways that was not happening.
 `OTHER_SWIFT_FLAGS` was read for one `doctor` check and otherwise dropped. A
 project putting `-DUSE_LIVE_PRICING` there --- the same file this tool asks
 projects to base Debug on --- had `#if USE_LIVE_PRICING` take the other branch
-in every patch, silently. `-enable-bare-slash-regex`, which Xcode passes as a
-matter of course, made every body containing a regex literal fail to compile
-against generated source. It is now forwarded whole.
+in every patch, silently. It is now forwarded whole.
+
+`-enable-bare-slash-regex` is not in `OTHER_SWIFT_FLAGS`: Xcode adds it itself,
+from `SWIFT_ENABLE_BARE_SLASH_REGEX`, which `-showBuildSettings` omits unless a
+project sets it. Without it every Swift 5 body containing a regex literal
+failed with "'/' is not a prefix unary operator" against generated source. It
+is added under Swift.xcspec's own condition --- the setting is not `NO` and
+the effective language mode is 4, 4.2 or 5 --- and not for Swift 6, which has
+the syntax by default. One case cannot be told apart: a project that sets the
+setting to an empty value turns the flag off in Xcode, but the setting then
+disappears from `-showBuildSettings` exactly as an unset one does, so the
+patch still gets the flag. Set it to `NO` instead.
 
 `SWIFT_UPCOMING_FEATURE_*` was forwarded by its setting suffix. Xcode turns
 `SWIFT_UPCOMING_FEATURE_EXISTENTIAL_ANY` into
@@ -403,6 +412,95 @@ language mode exists to prevent. A package target's effective Swift settings
 are now read from SwiftPM's evaluated manifest. Conditional defines, unsafe
 flags, language mode, and upcoming or experimental features are applied per
 target; a setting that cannot be represented is refused rather than guessed.
+
+The Clang side reached nothing at all. A patch does `@testable import App`, and
+that import reads the module's bridging header and C modules through the
+patch's own Clang importer. With no `-Xcc` arguments, a target mixing in
+Objective-C failed with "'LegacyCounter.h' file not found" and "failed to import
+bridging header", and a package target depending on a C target with its own
+`module.modulemap` failed with "missing required module". Both were reported as
+"fix the source and save again", which no edit can satisfy. Measured on
+`examples/MixedApp` against Xcode 27.2's own `swiftc` invocation, and checked
+against Swift Build's header search code, an Xcode target now forwards, in
+Xcode's order and shapes:
+
+-   the header maps Swift Build writes under `TARGET_TEMP_DIR`:
+    `-generated-files` and `-project-headers` as `-iquote`,
+    `-own-target-headers` and the all-targets map as `-I`. Swift Build's
+    condition is `USE_HEADERMAP` and not `SWIFT_DISABLE_HEADERMAPS`. Which maps
+    exist is decided when a patch compiles, not when the watcher resolves its
+    settings, so a map written by a later build is still used. The all-targets
+    map is `-all-non-framework-target-headers` when the target uses Swift
+    Build's product-headers VFS and `-all-target-headers` otherwise; nothing
+    reports which, so the first is used when it was written and the second
+    stands in when only it was. The second branch is read from Swift Build's
+    source and has not been measured.
+-   `USER_HEADER_SEARCH_PATHS` as `-iquote`, or `-I` under the legacy
+    `ALWAYS_SEARCH_USER_PATHS = YES`;
+-   `HEADER_SEARCH_PATHS` as `-I`.
+-   Relative entries in both are made absolute against `PROJECT_DIR`, the
+    working directory Xcode gives the Swift compile, before `/**` is expanded
+    --- the patch compiles from elsewhere, and a relative `Sources/Legacy`
+    found the header only from the project.
+-   `GCC_PREPROCESSOR_DEFINITIONS` as `-D`, one argument per definition, split
+    by the same rules as every other list. A wrong value here compiles
+    silently, so the tests compare values whole and the example's headers
+    refuse a wrong one.
+
+`OTHER_CFLAGS` and `GCC_PREPROCESSOR_DEFINITIONS_NOT_USED_IN_PRECOMPS` are not
+forwarded, because Xcode does not give them to the Swift compile; a patch would
+otherwise see definitions the original never saw. Framework targets get the
+same derivation from their own settings --- when those settings are known: see
+below.
+
+A module map a package's C target ships in its own sources is in no place the
+missing-module retry used to look. It now asks, in order:
+
+1.  the explicit-module dependency graph Xcode wrote for the module being
+    patched (`Objects-normal/<arch>/<Module>-dependencies-*.json`), in the
+    configuration, SDK and architecture of the running build only. Its
+    `clangModuleMapPath` is the map that compile used. Graphs of other
+    targets, configurations or slices are not read at all, because a newer
+    one naming another map of the same name was measured winning over the
+    right one when they were merely ranked lower;
+2.  the package checkouts, then the maps SwiftPM generates, as before;
+3.  the local packages the project references (`XCLocalSwiftPackageReference`).
+
+A map counts only if it declares the module at its top level, outside
+comments: a file named `CBase.modulemap` that declares `Other`, or a
+`// module CBase` comment, was being accepted. The first of those places with
+any candidate decides; two different maps there are reported, not guessed. A
+map that let a patch compile is remembered for that module, so the next save
+does not search again. Both "missing required module 'X'" and the plural
+"missing required modules: 'X', 'Y'" are recovered.
+
+Only the compiler's error lines are read to decide what kind of failure it was
+--- not warnings, notes, or the source lines it quotes. A bridging header that
+cannot be read, a C header that is not found, or a module whose map cannot be
+found, is ambiguous, or does not help, is reported as a configuration problem
+that names what is missing and asks for a report, since the gap is this tool's
+rather than the developer's. Before that rule, a patch body containing the
+string `"'Wrong.h' file not found"` was classified as a missing header.
+
+Not covered, and reported as a configuration problem when it matters:
+
+-   the product-headers VFS overlay (`-ivfsoverlay .../all-product-headers.yaml`,
+    whose directory name contains a hash), so headers another framework target
+    exposes through it are not found;
+-   the `DerivedSources` include paths, and the `-Xcc` arguments a package
+    dependency contributes other than its module map;
+-   local packages added only to a workspace and not to the project, unless
+    the dependency graph names their map;
+-   a framework target's own settings when the watcher is started by the
+    Scheme's Build post-action without `--derived-data-path`. That path uses
+    the app target's exported environment and does not query `xcodebuild`, so
+    a framework found through the app's dependencies has no settings, and a
+    patch of it is refused with "compiler settings are unavailable" rather
+    than compiled with the app's. Querying `xcodebuild` from every post-action
+    would cost seconds per build and is left for later.
+
+Reading Xcode's own `swiftc` arguments from the build log would bring most of
+these; that is a larger change with no supported interface behind it.
 
 One thing the same review found *not* to be a problem is worth writing down, so
 it is not re-litigated. `SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor` is not
