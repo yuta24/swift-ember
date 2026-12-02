@@ -72,6 +72,12 @@ public struct BuildContext: Codable, Sendable {
     public var xcodeTestSources: XcodeProjectSources?
     public var xcodeNonTestSources: XcodeProjectSources?
 
+    /// Directories of the local Swift packages the Xcode project references.
+    /// A C target in one of them can ship its own `module.modulemap`, which
+    /// lives in the package's sources rather than anywhere in DerivedData, and
+    /// a patch that imports a module depending on it needs that map.
+    public var localPackageDirectories: [String] = []
+
     public var unwatchedSourcePaths: [String] { excludedSourcePaths + buildOutputPaths }
 
     /// Bundle identifier of the running application, used to find its data
@@ -188,6 +194,7 @@ public struct BuildContext: Codable, Sendable {
         xcodeSourceTargets = try container.decodeIfPresent([XcodeSourceTarget].self, forKey: .xcodeSourceTargets)
         xcodeTestSources = try container.decodeIfPresent(XcodeProjectSources.self, forKey: .xcodeTestSources)
         xcodeNonTestSources = try container.decodeIfPresent(XcodeProjectSources.self, forKey: .xcodeNonTestSources)
+        localPackageDirectories = try container.decodeIfPresent([String].self, forKey: .localPackageDirectories) ?? []
         debugDylibPath = try container.decodeIfPresent(String.self, forKey: .debugDylibPath)
         deviceIdentifier = try container.decodeIfPresent(String.self, forKey: .deviceIdentifier)
         simulatorIdentifier = try container.decodeIfPresent(String.self, forKey: .simulatorIdentifier)

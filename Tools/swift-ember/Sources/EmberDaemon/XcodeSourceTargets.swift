@@ -73,6 +73,33 @@ extension XcodeProject {
         return frameworks.sorted()
     }
 
+    /// Local packages added to the project with "Add Local...", which Xcode
+    /// records as `XCLocalSwiftPackageReference` with a path relative to the
+    /// directory holding the `.xcodeproj`.
+    static func localPackageDirectories(in settings: [[String: String]]) -> [String] {
+        var projects: [String] = []
+        for target in settings {
+            if let project = target["PROJECT_FILE_PATH"], project.hasPrefix("/"), !projects.contains(project) {
+                projects.append(project)
+            }
+        }
+        var directories: [String] = []
+        for project in projects {
+            guard let objects = readProject(at: project)?["objects"] as? [String: [String: Any]] else { continue }
+            let base = URL(fileURLWithPath: project).deletingLastPathComponent()
+            for object in objects.values.sorted(by: { ($0["relativePath"] as? String ?? "") < ($1["relativePath"] as? String ?? "") })
+            where object["isa"] as? String == "XCLocalSwiftPackageReference" {
+                guard let relative = object["relativePath"] as? String, !relative.isEmpty else { continue }
+                let url = relative.hasPrefix("/")
+                    ? URL(fileURLWithPath: relative, isDirectory: true)
+                    : base.appendingPathComponent(relative, isDirectory: true)
+                let path = url.standardizedFileURL.path
+                if !directories.contains(path) { directories.append(path) }
+            }
+        }
+        return directories
+    }
+
     static func readProject(at path: String) -> [String: Any]? {
         let file = URL(fileURLWithPath: path).appendingPathComponent("project.pbxproj")
         guard let data = try? Data(contentsOf: file) else { return nil }

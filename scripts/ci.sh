@@ -21,7 +21,7 @@ cd "$ROOT"
 # Stages that need a booted simulator are listed separately rather than
 # inferred, so that skipping "the simulator" does not quietly skip a build that
 # never needed one.
-ALWAYS_STAGES="toolchain script-tests build release-assets tests fixtures runtime-toolchains xcode-build"
+ALWAYS_STAGES="toolchain script-tests build release-assets tests fixtures runtime-toolchains xcode-build xcode-patches"
 SIMULATOR_STAGES="simulator fixtures-simulator examples ui-fixtures doctor"
 ALL_STAGES="$ALWAYS_STAGES $SIMULATOR_STAGES"
 
@@ -67,10 +67,10 @@ fi
 case "$PROFILE" in
     "") RUN_STAGES="$ALL_STAGES" ;;
     pull-request)
-        RUN_STAGES="toolchain script-tests build release-assets tests fixtures"
+        RUN_STAGES="toolchain script-tests build release-assets tests fixtures xcode-patches"
         ;;
     pull-request-oldest)
-        RUN_STAGES="toolchain build tests"
+        RUN_STAGES="toolchain build tests xcode-patches"
         ;;
     *)
         echo "unknown profile: $PROFILE" >&2
@@ -252,6 +252,12 @@ build_xcode_example() {
     return "$ok"
 }
 
+# Patches against a project that mixes Objective-C and a local package's C
+# target, compiled through the watcher's own pipeline. Needs the Simulator
+# SDK, not a booted simulator. Without it, nothing checked that a patch could
+# read a bridging header or a package's own module map.
+check_xcode_patches() { ./examples/MixedApp/check.sh; }
+
 # --- simulator -------------------------------------------------------------
 
 # Chosen to match the SDK of the selected toolchain. Taking whichever device
@@ -335,6 +341,7 @@ step tests run_tests
 step fixtures ./fixtures/run.sh --results "$RESULTS_DIR/macos.yaml"
 step runtime-toolchains check_runtime_across_toolchains
 step xcode-build build_xcode_example
+step xcode-patches check_xcode_patches
 if [ "$SKIP_SIMULATOR" -eq 0 ]; then
     step simulator boot_simulator
     step fixtures-simulator run_simulator_fixtures

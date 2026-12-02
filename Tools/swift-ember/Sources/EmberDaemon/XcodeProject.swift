@@ -143,6 +143,7 @@ public struct XcodeProject: Sendable {
         let membership = Self.projectSources(in: [settings] + queriedTargets)
         context.xcodeTestSources = membership.test
         context.xcodeNonTestSources = membership.other
+        context.localPackageDirectories = Self.localPackageDirectories(in: [settings] + queriedTargets)
         return Resolved(context: context, settings: settings)
     }
 
@@ -163,10 +164,9 @@ public struct XcodeProject: Sendable {
         // that puts `-DUSE_LIVE_PRICING` here -- the second most obvious place
         // to put a compilation condition, and the same file this tool asks
         // projects to base Debug on -- had `#if USE_LIVE_PRICING` take the
-        // other branch in every patch, silently. `-enable-bare-slash-regex`,
-        // which Xcode passes as a matter of course, made every body containing
-        // a regex literal fail to compile with "'/' is not a prefix unary
-        // operator" against generated source the developer never wrote.
+        // other branch in every patch, silently. A project that lists
+        // `-enable-bare-slash-regex` here keeps it; Xcode's own copy of that
+        // flag is not in this setting and is added below.
         //
         // The two flags this tool asks for itself are in here too and are
         // harmless on a patch: implicit dynamic makes the patch's own
@@ -181,11 +181,27 @@ public struct XcodeProject: Sendable {
         // with "invalid value '5.0'". The hand-normalisation below is the
         // fallback, and it is wrong for anything not ending in `.0` -- which is
         // why the resolved value is preferred over reimplementing it.
+        let languageVersion: String?
         if let effective = settings["EFFECTIVE_SWIFT_VERSION"], !effective.isEmpty {
-            flags += ["-swift-version", effective]
+            languageVersion = effective
         } else if let version = settings["SWIFT_VERSION"], !version.isEmpty {
-            let normalised = version.hasSuffix(".0") ? String(version.dropLast(2)) : version
-            flags += ["-swift-version", normalised]
+            languageVersion = version.hasSuffix(".0") ? String(version.dropLast(2)) : version
+        } else {
+            languageVersion = nil
+        }
+        if let languageVersion { flags += ["-swift-version", languageVersion] }
+
+        // Xcode passes this itself and reports it nowhere: it is not in
+        // OTHER_SWIFT_FLAGS, and `SWIFT_ENABLE_BARE_SLASH_REGEX` is absent
+        // from `-showBuildSettings` unless a project sets it. Swift.xcspec
+        // defaults it to YES under the condition copied here; Swift 6 has the
+        // syntax on by default. Without it, every patch of a Swift 5 body
+        // containing a regex literal failed with "'/' is not a prefix unary
+        // operator".
+        if let languageVersion, ["4", "4.2", "5"].contains(languageVersion),
+           settings["SWIFT_ENABLE_BARE_SLASH_REGEX"] != "NO",
+           !flags.contains("-enable-bare-slash-regex") {
+            flags.append("-enable-bare-slash-regex")
         }
         if let strictness = settings["SWIFT_STRICT_CONCURRENCY"], !strictness.isEmpty {
             flags += ["-strict-concurrency=\(strictness)"]
@@ -201,6 +217,76 @@ public struct XcodeProject: Sendable {
             flags += ["-enable-upcoming-feature",
                       Self.featureName(fromSettingSuffix:
                         key.replacingOccurrences(of: "SWIFT_UPCOMING_FEATURE_", with: ""))]
+        }
+        return flags + clangImporterFlags(from: settings)
+    }
+
+    /// What the module's Clang importer was given, so a patch that imports the
+    /// module can read its bridging header and C headers the same way.
+    ///
+    /// A patch does not import the bridging header itself, but
+    /// `@testable import App` does: the module records it, and the patch's
+    /// importer has to find every header it includes. None of these settings
+    /// reached the patch before, so a mixed Objective-C target failed with
+    /// "'LegacyCounter.h' file not found" against a header the developer never
+    /// touched.
+    ///
+    /// The shapes and order are what Xcode 27.2 passed to `swiftc` for an
+    /// application target, read from its build log. Two settings are left out
+    /// on that evidence: Xcode does not pass `OTHER_CFLAGS` or
+    /// `GCC_PREPROCESSOR_DEFINITIONS_NOT_USED_IN_PRECOMPS` to the Swift
+    /// compile, so passing them here would make a patch see definitions the
+    /// original never saw.
+    static func clangImporterFlags(from settings: [String: String]) -> [String] {
+        var flags: [String] = []
+
+        // Header maps are how `#import "LegacyCounter.h"` finds a header that
+        // sits next to its sources. They are build outputs whose paths are
+        // reported nowhere, so these are the names Swift Build gives them, in
+        // its order and shapes. Whether each exists is decided when a patch
+        // compiles (`PatchCompiler.resolvingHeaderMaps`), not here: a map
+        // written after the watcher resolved its settings still counts.
+        //
+        // Swift Build's condition is `USE_HEADERMAP && !(forSwift &&
+        // SWIFT_DISABLE_HEADERMAPS)`. It passes the all-targets map as
+        // `-all-non-framework-target-headers` when the target uses the
+        // product-headers VFS and as `-all-target-headers` otherwise; which
+        // of those it did is not a setting, so the compile picks the one that
+        // was written, preferring the VFS form Xcode 27.2 used here.
+        if settings["USE_HEADERMAP"] != "NO", settings["SWIFT_DISABLE_HEADERMAPS"] != "YES",
+           let directory = settings["TARGET_TEMP_DIR"], directory.hasPrefix("/"),
+           let product = settings["PRODUCT_NAME"], !product.isEmpty {
+            func map(_ suffix: String) -> String {
+                lexicallyNormalized(directory + "/\(product)-\(suffix).hmap")
+            }
+            flags += ["-Xcc", "-iquote", "-Xcc", map("generated-files")]
+            flags += ["-Xcc", "-I" + map("own-target-headers")]
+            flags += ["-Xcc", "-I" + map("all-non-framework-target-headers")]
+            flags += ["-Xcc", "-iquote", "-Xcc", map("project-headers")]
+        }
+
+        // Relative entries are relative to the project directory, which is
+        // the working directory Xcode gives the Swift compile. The patch
+        // compiles somewhere else, so they are made absolute against it --
+        // before `/**` is expanded, so the walk starts in the same place.
+        let base = projectDirectory(from: settings)
+
+        // Quote-only unless the project still asks for the legacy behaviour,
+        // which Xcode answers with -I.
+        let userPathsAreQuoted = settings["ALWAYS_SEARCH_USER_PATHS"] != "YES"
+        for path in parseSearchPaths(settings["USER_HEADER_SEARCH_PATHS"], relativeTo: base) {
+            flags += userPathsAreQuoted ? ["-Xcc", "-iquote", "-Xcc", path] : ["-Xcc", "-I" + path]
+        }
+        for path in parseSearchPaths(settings["HEADER_SEARCH_PATHS"], relativeTo: base) {
+            flags += ["-Xcc", "-I" + path]
+        }
+
+        // A wrong value here compiles without complaint and gives the patch a
+        // different constant than the running code, so these are split by the
+        // same rules as every other list and passed one argument each, never
+        // re-joined or re-quoted.
+        for definition in parseSettingList(settings["GCC_PREPROCESSOR_DEFINITIONS"]) where !definition.isEmpty {
+            flags += ["-Xcc", "-D" + definition]
         }
         return flags
     }
@@ -437,6 +523,45 @@ public struct XcodeProject: Sendable {
 
     static func parseSearchPaths(_ value: String?) -> [String] {
         parseSettingList(value).filter { !$0.isEmpty }.flatMap(expandingRecursive)
+    }
+
+    /// Header search paths, with relative entries anchored where Xcode's
+    /// compile would resolve them. Without a base they are left as they are.
+    static func parseSearchPaths(_ value: String?, relativeTo base: String?) -> [String] {
+        parseSettingList(value).filter { !$0.isEmpty }.map { path in
+            guard !path.hasPrefix("/"), let base else { return path }
+            let recursive = path.hasSuffix("/**")
+            let stem = recursive ? String(path.dropLast(3)) : path
+            let absolute = lexicallyNormalized(base + "/" + stem)
+            return recursive ? absolute + "/**" : absolute
+        }.flatMap(expandingRecursive)
+    }
+
+    /// Folds `.`, `..` and repeated separators without touching the file
+    /// system. `standardizedFileURL` also drops a leading `/private`, which
+    /// made the root of a `/**` walk disagree with the paths found under it.
+    package static func lexicallyNormalized(_ path: String) -> String {
+        var components: [Substring] = []
+        for component in path.split(separator: "/") {
+            switch component {
+            case ".": continue
+            case "..": if !components.isEmpty { components.removeLast() }
+            default: components.append(component)
+            }
+        }
+        return "/" + components.joined(separator: "/")
+    }
+
+    /// The Swift compile's working directory in Xcode: `PROJECT_DIR`, which
+    /// is where `-working-directory` pointed in Xcode 27.2's invocation.
+    static func projectDirectory(from settings: [String: String]) -> String? {
+        for key in ["PROJECT_DIR", "SRCROOT"] {
+            if let value = settings[key], value.hasPrefix("/") { return value }
+        }
+        if let project = settings["PROJECT_FILE_PATH"], project.hasPrefix("/") {
+            return URL(fileURLWithPath: project).deletingLastPathComponent().path
+        }
+        return nil
     }
 
     /// `/**` means "and every directory under it" to Xcode, which enumerates

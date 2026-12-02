@@ -263,7 +263,12 @@ private let appSettings = [
     resolver = ModuleResolver(context: context, cacheDirectory: cache)
     #expect(try resolver.resolve(unscheduled).get().module == "FeatureKit")
     #expect(try resolver.resolve(duplicate).get().module == "App")
-    #expect(resolver.compilerFlags(for: "FeatureKit") == ["-D", "FEATURE_DEBUG"])
+    // The framework's own settings, including the candidate header maps in
+    // its own TARGET_TEMP_DIR; whether those exist is decided at compile time.
+    let featureFlags = try #require(resolver.compilerFlags(for: "FeatureKit"))
+    #expect(Array(featureFlags.prefix(2)) == ["-D", "FEATURE_DEBUG"])
+    #expect(featureFlags.dropFirst(2).allSatisfy { $0 == "-Xcc" || $0 == "-iquote"
+        || ($0.hasSuffix(".hmap") && $0.contains(frameworkDirectory.lastPathComponent + "/FrameworkProduct-")) })
 }
 
 @Test func unbuiltXcodeTestTargetsAreRecognizedFromProjectMembership() throws {
