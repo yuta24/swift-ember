@@ -221,3 +221,118 @@ private func write(_ source: String, to url: URL) throws {
         #expect(later.reason.contains("Old.swift"))
     }
 }
+
+// MARK: - FSEvents wake-ups
+
+private final class ChangeLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var batches: [[FileWatcher.Change]] = []
+    func append(_ batch: [FileWatcher.Change]) { lock.withLock { batches.append(batch) } }
+    var all: [[FileWatcher.Change]] { lock.withLock { batches } }
+}
+
+private func waitUntil(timeout: Duration, _ condition: () -> Bool) async -> Bool {
+    let clock = ContinuousClock()
+    let deadline = clock.now + timeout
+    while clock.now < deadline {
+        if condition() { return true }
+        try? await Task.sleep(for: .milliseconds(5))
+    }
+    return condition()
+}
+
+private func temporaryRoot() throws -> URL {
+    let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent("swift-ember-fsevents-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    return root
+}
+
+@Test func aFileSystemEventReportsASaveLongBeforeThePollingInterval() async throws {
+    let root = try temporaryRoot()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let source = root.appendingPathComponent("Feature.swift")
+    try write("struct Feature { let value = 1 }", to: source)
+
+    // An interval no test run will reach: only an event can explain a report.
+    let watcher = FileWatcher(roots: [root], interval: .seconds(60))
+    try watcher.prime()
+    let log = ChangeLog()
+    watcher.start { log.append($0) }
+    defer { watcher.stop() }
+    #expect(watcher.isUsingFileSystemEvents)
+
+    // FSEvents may deliver the stream's own start-up after a short delay; let
+    // it settle so the measurement below is of the save.
+    try await Task.sleep(for: .milliseconds(200))
+    let clock = ContinuousClock()
+    let saved = clock.now
+    try write("struct Feature { let value = 2 }", to: source)
+    let reported = await waitUntil(timeout: .seconds(5)) {
+        log.all.flatMap { $0 }.contains(.init(url: source.standardizedFileURL, kind: .modified))
+    }
+    #expect(reported, "no change reported within 5 s; FSEvents did not wake the poll")
+    #expect(clock.now - saved < .seconds(2))
+}
+
+@Test func withoutFileSystemEventsTheIntervalStillDrivesDetection() async throws {
+    let root = try temporaryRoot()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let source = root.appendingPathComponent("Feature.swift")
+
+    let watcher = FileWatcher(roots: [root], interval: .milliseconds(20), fileSystemEvents: false)
+    try watcher.prime()
+    let log = ChangeLog()
+    watcher.start { log.append($0) }
+    defer { watcher.stop() }
+    #expect(!watcher.isUsingFileSystemEvents)
+
+    try write("struct Feature {}", to: source)
+    let reported = await waitUntil(timeout: .seconds(5)) {
+        log.all.flatMap { $0 }.contains(.init(url: source.standardizedFileURL, kind: .added))
+    }
+    #expect(reported)
+}
+
+@Test func stoppingDoesNotWaitForTheInterval() async throws {
+    let root = try temporaryRoot()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let watcher = FileWatcher(roots: [root], interval: .seconds(60))
+    try watcher.prime()
+    let log = ChangeLog()
+    watcher.start { log.append($0) }
+    watcher.stop()
+    #expect(!watcher.isUsingFileSystemEvents)
+
+    // A save after stop must not be reported, by an event or otherwise.
+    try write("struct Late {}", to: root.appendingPathComponent("Late.swift"))
+    try await Task.sleep(for: .milliseconds(300))
+    #expect(log.all.isEmpty)
+}
+
+@Test func eventsUnderHiddenOrExcludedDirectoriesDoNotWakeTheLoop() {
+    let roots = [(real: "/private/var/project/Sources", original: "/var/project/Sources")]
+    let filter = SourcePathFilter(
+        excluding: [URL(fileURLWithPath: "/var/project/Sources/Generated")])
+
+    #expect(SourceEvents.isRelevant("/private/var/project/Sources/Feature/", roots: roots, sourceFilter: filter))
+    #expect(SourceEvents.isRelevant("/var/project/Sources", roots: roots, sourceFilter: filter))
+    #expect(!SourceEvents.isRelevant("/private/var/project/Sources/.build/x/", roots: roots, sourceFilter: filter))
+    #expect(!SourceEvents.isRelevant("/private/var/project/Sources/Generated/A/", roots: roots, sourceFilter: filter))
+    #expect(SourceEvents.isRelevant("/private/var/project/Sources/GeneratedExtra/", roots: roots, sourceFilter: filter))
+    // Unknown is a wake: the scan, not this filter, decides what changed.
+    #expect(SourceEvents.isRelevant("/elsewhere/File.swift", roots: roots, sourceFilter: filter))
+}
+
+@Test func aSignalBeforeTheWaitIsNotLost() async {
+    let wakeup = PollWakeup()
+    wakeup.signal()
+    let clock = ContinuousClock()
+    let start = clock.now
+    await wakeup.wait(for: .seconds(60))
+    #expect(clock.now - start < .seconds(1))
+    // Consumed: the next wait runs to its interval.
+    let second = clock.now
+    await wakeup.wait(for: .milliseconds(50))
+    #expect(clock.now - second >= .milliseconds(40))
+}

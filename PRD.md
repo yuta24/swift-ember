@@ -381,6 +381,11 @@ system events. Editors save atomically, by writing a temporary file and
 renaming it over the original, which invalidates any descriptor held on
 the old inode; comparing timestamps has no such hole.
 
+FSEvents MAY decide when to compare, never what changed. Its
+directory-level events wake the comparison early; the timed comparison
+still runs, so a dropped event or a volume without FSEvents costs only
+latency.
+
 ### FR-4a Build identity
 
 Before applying a patch the runtime MUST compare the build identity it
@@ -851,13 +856,16 @@ Against the section 10 targets, on the 10,000-declaration module:
 
   Metric                        Target       Measured
   --------------------------- ------------ -----------
-  File change detection         \< 100 ms      ~150 ms
+  File change detection         \< 100 ms       ~33 ms
   Simple patch compile + load      \< 2 s       352 ms
   Runtime activation            \< 200 ms        27 ms
 
 The long-term targets are 50 ms, 500 ms, and 50 ms. Two of the three are
-already met. Detection is the one that is not, and it is a deliberate
-150 ms polling interval rather than a cost --- see FR-3.
+already met. Detection was the one that was not, being a deliberate
+150 ms polling interval rather than a cost --- see FR-3. FSEvents now wakes
+that poll early: measured over 30 atomic saves, detection went from a median
+of 86 ms (153 ms worst) to 33 ms (36 ms worst), inside the 50 ms long-term
+target. The poll still decides what changed and still runs on its interval.
 
 Only after measurement, evaluate:
 

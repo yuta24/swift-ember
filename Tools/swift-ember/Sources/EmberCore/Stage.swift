@@ -36,12 +36,18 @@ public struct EmberError: Error, Codable, Sendable, CustomStringConvertible {
     public let subject: String
     public let reason: String
     public let recovery: Recovery
+    /// A concrete edit that would make the refused change possible next time,
+    /// such as the SwiftUI opt-in written as a diff against the current file.
+    /// Advice only: nothing applies it.
+    public let suggestion: String?
 
-    public init(stage: Stage, subject: String, reason: String, recovery: Recovery) {
+    public init(stage: Stage, subject: String, reason: String, recovery: Recovery,
+                suggestion: String? = nil) {
         self.stage = stage
         self.subject = subject
         self.reason = reason
         self.recovery = recovery
+        self.suggestion = suggestion
     }
 
     public var description: String {
@@ -52,7 +58,8 @@ public struct EmberError: Error, Codable, Sendable, CustomStringConvertible {
         case .configure: "Action: fix the project configuration."
         case .retry: "Action: wait for source writes to finish and retry the command."
         }
-        return "[\(stage.rawValue)] \(subject)\n\(reason)\n\n\(action)"
+        let advice = suggestion.map { "\n\n\($0)" } ?? ""
+        return "[\(stage.rawValue)] \(subject)\n\(reason)\(advice)\n\n\(action)"
     }
 }
 
