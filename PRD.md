@@ -386,7 +386,10 @@ the old inode; comparing timestamps has no such hole.
 FSEvents MAY decide when to compare, never what changed. Its
 directory-level events wake the comparison early; the timed comparison
 still runs, so a dropped event or a volume without FSEvents costs only
-latency.
+latency. While the stream runs, the timed comparison slows to every 2 s,
+because a comparison costs time in proportion to the tree (139 ms for
+10,000 files in a release build, which at 150 ms kept half a core busy).
+A stream that cannot start keeps the 150 ms interval.
 
 ### FR-4a Build identity
 
@@ -867,7 +870,8 @@ already met. Detection was the one that was not, being a deliberate
 150 ms polling interval rather than a cost --- see FR-3. FSEvents now wakes
 that poll early: measured over 30 atomic saves, detection went from a median
 of 86 ms (153 ms worst) to 33 ms (36 ms worst), inside the 50 ms long-term
-target. The poll still decides what changed and still runs on its interval.
+target. The poll still decides what changed, and runs every 2 s as a
+backstop while FSEvents is active.
 
 Only after measurement, evaluate:
 
