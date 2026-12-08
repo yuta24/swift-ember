@@ -21,10 +21,23 @@ jobs:
   test:
     name: ${{ matrix.runner }}
     runs-on: ${{ matrix.runner }}
+    # A backstop under ci.sh's own limit on the tests stage. The default is
+    # six hours, which is what an earlier stall cost.
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        runner: [macos-15, macos-26, xcode-27]
+        # release-assets runs on pull requests only where releases are built
+        # (release.yml uses macos-26). It is the one stage that needs the host
+        # tool optimized, and that build took 4.5 to 8 minutes per runner.
+        # Pushes to main still run it on every runner.
+        include:
+          - runner: macos-15
+            pull-request-profile: pull-request-without-release
+          - runner: macos-26
+            pull-request-profile: pull-request
+          - runner: xcode-27
+            pull-request-profile: pull-request-without-release
     steps:
       - uses: actions/checkout@v7
 
@@ -61,7 +74,7 @@ jobs:
       # debugged from a log.
       - name: Run the pull request suite
         if: github.event_name == 'pull_request'
-        run: scripts/ci.sh --profile pull-request
+        run: scripts/ci.sh --profile ${{ matrix.pull-request-profile }}
 
       - name: Run the full suite
         if: github.event_name != 'pull_request'
@@ -116,6 +129,7 @@ jobs:
   oldest-supported:
     name: oldest available toolchain
     runs-on: macos-26
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
       - name: Select the oldest toolchain at or above the floor
