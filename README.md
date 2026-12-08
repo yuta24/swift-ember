@@ -184,6 +184,14 @@ rebuild once. The source file must import `EmberSwiftUI` directly so the
 conservative classifier can prove that both names are this package's API. Both
 opt-ins are no-ops in Release.
 
+When you edit the body of a View that has not opted in, `watch` refuses the
+reload as before and prints the opt-in for that View as a diff against the
+current file: the `EmberSwiftUI` import, the `@ObserveEmber` property and the
+outermost `.emberable()` (wrapping several builder statements in a `Group`)
+that are still missing. Apply it and rebuild once. Steps that cannot be written
+as plain insertions, such as a View declared in another file, are described in
+words instead.
+
 `Ember.start()` also decides what a UIKit app does when a patch lands. By
 default it invalidates layout and reloads lists, which is what makes the edit
 visible; `Ember.start(refresh: .none)` turns that off if the app would rather
@@ -590,7 +598,7 @@ process ID.
 | `connection_refused` | `message` and, when available, `processId` |
 | `disconnected`, `stopped` | Common fields only |
 | `reloaded` | `generation`, `declarations`, `carried`, `verified`, `registered`, `refreshed`, `oneShot`, `timings`, and `totalMs` |
-| `error`, `rebuild_required`, `session_uncertain` | `stage`, `subject`, `reason`, and `recovery` |
+| `error`, `rebuild_required`, `session_uncertain` | `stage`, `subject`, `reason`, `recovery`, and, when available, `suggestion` |
 | `warning`, `rebuild_failed` | `message` |
 | `rebuild_started` | `directory` |
 | `rebuild_completed` | `processId` of the replacement app |

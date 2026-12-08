@@ -36,7 +36,8 @@ private func reloadReport(_ timeline: StageTimeline, withDetails: Bool = false) 
     let lines = JSONLines()
     let output = WatchOutput(json: true, writeLine: lines.append)
     let rebuild = EmberError(stage: .classify, subject: "App.swift",
-                             reason: "new stored property", recovery: .rebuild)
+                             reason: "new stored property", recovery: .rebuild,
+                             suggestion: "--- App.swift\n+++ App.swift")
     let failure = EmberError(stage: .compile, subject: "App.swift",
                              reason: "first line\nsecond line\r\n\"quoted\"", recovery: .editAndRetry)
     let uncertain = EmberError(stage: .load, subject: "App", reason: "lost connection", recovery: .restart)
@@ -86,6 +87,7 @@ private func reloadReport(_ timeline: StageTimeline, withDetails: Bool = false) 
         #expect(doc["subject"] as? String == error.subject)
         #expect(doc["reason"] as? String == error.reason)
         #expect(doc["recovery"] as? String == error.recovery.rawValue)
+        #expect(doc["suggestion"] as? String == error.suggestion)
     }
     #expect(byType["warning"]?["message"] as? String == "runtime diagnostic")
     #expect(byType["rebuild_started"]?["directory"] as? String == "/Project")

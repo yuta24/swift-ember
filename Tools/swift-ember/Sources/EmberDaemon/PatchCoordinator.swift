@@ -665,8 +665,18 @@ public actor PatchCoordinator {
                 case .rebuildRequired(let reason):
                     refusedURLs.insert(url)
                     if refusal == nil {
+                        // Only when the refusal shown is the SwiftUI one: a
+                        // stored property added alongside still needs its own
+                        // rebuild, and a diff beside it would read as the fix.
+                        let bodies = SwiftUIOptInSuggestion.refusedBodies(
+                            before: baselineIndex, after: currentIndex)
+                        let suggestion = bodies.contains { reason.hasPrefix($0 + ": ") }
+                            ? SwiftUIOptInSuggestion.make(
+                                source: current, path: url.path, identities: bodies)
+                            : nil
                         refusal = EmberError(stage: .classify, subject: url.lastPathComponent,
-                                             reason: reason, recovery: .rebuild)
+                                             reason: reason, recovery: .rebuild,
+                                             suggestion: suggestion)
                     }
                 case .hotPatch(let plan):
                     guard let resolution = resolutions[url] ?? (try? resolver.resolve(url).get()),
