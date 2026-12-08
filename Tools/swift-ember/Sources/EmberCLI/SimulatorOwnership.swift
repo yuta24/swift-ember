@@ -43,6 +43,8 @@ final class SimulatorOwnership: @unchecked Sendable {
     }
     deinit { if let port { CFMessagePortInvalidate(port) } }
 
+    private static let replies = DispatchQueue(label: "dev.swift-ember.simulator-ownership")
+
     static func acquire(simulator: String, bundle: String, owner: Owner) throws -> SimulatorOwnership {
         let key = "\(getuid())|\(simulator.uppercased())|\(bundle)"
         let digest = SHA256.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined()
@@ -84,7 +86,12 @@ final class SimulatorOwnership: @unchecked Sendable {
             }
             throw Conflict(simulator: simulator, bundle: bundle, owner: current)
         }
-        CFMessagePortSetDispatchQueue(local, DispatchQueue.global())
+        // A serial queue of its own rather than `DispatchQueue.global()`.
+        // A serial queue is overcommit, so a contender's request is answered
+        // even when every cooperative thread in this process is blocked; on
+        // the global queue the reply waited for a thread past the contender's
+        // one-second timeout, and the conflict named no owner.
+        CFMessagePortSetDispatchQueue(local, replies)
         return SimulatorOwnership(port: local)
     }
 

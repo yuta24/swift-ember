@@ -691,18 +691,26 @@ package enum Subprocess {
         // back fine and 300 KB hung forever. The caller is
         // `xcodebuild -showBuildSettings` at daemon start, so the symptom was
         // `watch` never finishing starting, with nothing printed.
+        //
+        // Standard error is read on a thread of its own and standard output on
+        // the caller's, not both on `DispatchQueue.global()`. Callers block
+        // here from Swift concurrency's cooperative pool; with every one of
+        // its threads waiting on a global-queue read, the global queue had no
+        // thread to run those reads on, and the whole pool stopped. Measured
+        // with the daemon tests run in parallel: ten cooperative threads in
+        // the wait, a child blocked writing 300 KB to stderr, and no thread
+        // reading it. A `Thread` does not come from either pool.
         let collected = Collected()
-        let group = DispatchGroup()
-        for (handle, isStandardOutput) in [(out.fileHandleForReading, true),
-                                           (err.fileHandleForReading, false)] {
-            group.enter()
-            DispatchQueue.global().async {
-                let data = handle.readDataToEndOfFile()
-                collected.store(data, isStandardOutput: isStandardOutput)
-                group.leave()
-            }
+        let errorRead = DispatchSemaphore(value: 0)
+        let errorHandle = err.fileHandleForReading
+        let reader = Thread {
+            collected.store(errorHandle.readDataToEndOfFile(), isStandardOutput: false)
+            errorRead.signal()
         }
-        group.wait()
+        reader.name = "dev.swift-ember.subprocess-stderr"
+        reader.start()
+        collected.store(out.fileHandleForReading.readDataToEndOfFile(), isStandardOutput: true)
+        errorRead.wait()
         process.waitUntilExit()
 
         return SeparatedResult(exitCode: process.terminationStatus,
