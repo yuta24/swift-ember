@@ -5,6 +5,7 @@
 #   scripts/ci.sh                     everything
 #   scripts/ci.sh --skip-simulator    only the stages that need no simulator
 #   scripts/ci.sh --profile pull-request  the faster pull request suite
+#   EMBER_TEST_TIMEOUT=<seconds>      limit for the tests stage (default 900)
 #   scripts/ci.sh --only <stage>      one stage; --list-stages to see them
 #
 # Keeping this out of the workflow file is deliberate. PRD.md section 13 asks
@@ -29,7 +30,7 @@ SKIP_SIMULATOR=0
 ONLY=""
 PROFILE=""
 
-usage() { sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; }
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -69,12 +70,19 @@ case "$PROFILE" in
     pull-request)
         RUN_STAGES="toolchain script-tests build release-assets tests fixtures xcode-patches"
         ;;
+    # The same, less release-assets: the only stage that needs the host tool
+    # optimized, and that build took 4.5 to 8 minutes of every runner's pull
+    # request job. One runner in the matrix still runs it on every pull
+    # request, and pushes to main run it on all of them.
+    pull-request-without-release)
+        RUN_STAGES="toolchain script-tests build tests fixtures xcode-patches"
+        ;;
     pull-request-oldest)
         RUN_STAGES="toolchain build tests xcode-patches"
         ;;
     *)
         echo "unknown profile: $PROFILE" >&2
-        echo "profiles: pull-request pull-request-oldest" >&2
+        echo "profiles: pull-request pull-request-without-release pull-request-oldest" >&2
         exit 64
         ;;
 esac
@@ -119,13 +127,17 @@ check_toolchain() {
 
 # --- host ------------------------------------------------------------------
 
-# Both configurations, and the debug one is not redundant. EMBER_ENABLED is
-# defined only for debug, so a release build compiles the runtime's dialling
-# and loading code to nothing -- which is how a type-checker crash in that file
-# went unnoticed on three shipping toolchains.
+# Both configurations of the runtime, and the debug one is not redundant.
+# EMBER_ENABLED is defined only for debug, so a release build compiles the
+# runtime's dialling and loading code to nothing -- which is how a
+# type-checker crash in that file went unnoticed on three shipping toolchains.
+#
+# The host tool is built for debug only. Its release build is what
+# release-assets packages, so that stage builds it; building it here as well
+# made every profile pay for it, including the ones that never package.
 build_package() {
     # Build the dependency-free package exactly as applications consume it,
-    # then build the separately distributed host tool in both configurations.
+    # then the separately distributed host tool.
     local app_dependencies
     app_dependencies="$(swift package show-dependencies --format text)" || return 1
     case "$app_dependencies" in
@@ -138,15 +150,74 @@ build_package() {
     esac
     swift build || return 1
     swift build -c release || return 1
-    swift build --package-path "$TOOL_PACKAGE" || return 1
-    swift build -c release --package-path "$TOOL_PACKAGE"
+    swift build --package-path "$TOOL_PACKAGE"
+}
+
+# Stops a command, and every process it started, once it has run for $1
+# seconds. Written out rather than taken from timeout(1), which macOS did not
+# ship until recently, and which stops only the process it started: an orphaned
+# test runner would keep the job waiting anyway.
+#
+# The tree is listed before anything is signalled: once a parent exits, its
+# children belong to launchd and can no longer be found from it. Whatever
+# outlives TERM by ten seconds gets KILL, because a stalled process that
+# ignores TERM is exactly the one this is for.
+descendants() {
+    local child
+    for child in $(pgrep -P "$1"); do
+        echo "$child"
+        descendants "$child"
+    done
+}
+
+stop_tree() {
+    local pids pid
+    pids="$1 $(descendants "$1")"
+    kill -TERM $pids 2>/dev/null
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        for pid in $pids; do
+            kill -0 "$pid" 2>/dev/null && break
+            pid=""
+        done
+        [ -z "$pid" ] && return 0
+        sleep 1
+    done
+    kill -KILL $pids 2>/dev/null
+    return 0
+}
+
+with_timeout() {
+    local limit="$1" pid watchdog status
+    shift
+    "$@" &
+    pid=$!
+    (
+        sleep "$limit"
+        echo "timed out after ${limit}s, stopping: $*" >&2
+        stop_tree "$pid"
+    ) &
+    watchdog=$!
+    wait "$pid"
+    status=$?
+    # Its pending sleep too, or the job waits on it holding the log's pipe.
+    kill -TERM $watchdog $(descendants "$watchdog") 2>/dev/null
+    wait "$watchdog" 2>/dev/null
+    return "$status"
 }
 
 run_tests() {
-    # Several test targets synchronously wait for compiler, SwiftPM, and fixture
-    # processes. On hosted macOS runners, parallel execution can occupy every
-    # cooperative-executor thread and stall the suite indefinitely.
-    swift test --package-path "$TOOL_PACKAGE" --no-parallel
+    # Serially. Several test targets wait synchronously for compiler, SwiftPM
+    # and fixture processes, and each wait holds a cooperative-pool thread. A
+    # hosted runner has three, so in parallel a test that measures time can
+    # sit unscheduled for 30 to 50 s behind them and fail -- tried, and 1 to 6
+    # such tests failed on every runner. (The indefinite stall that first made
+    # this serial was a separate deadlock, fixed: with the pool held to one
+    # thread the parallel suite still runs to the end.)
+    #
+    # The limit is for whatever stall comes next. Without it a hang held the
+    # runner for the job's six hours and said nothing about where it was.
+    with_timeout "${EMBER_TEST_TIMEOUT:-900}" \
+        swift test --package-path "$TOOL_PACKAGE" --no-parallel
 }
 
 check_release_assets() {

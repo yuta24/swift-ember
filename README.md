@@ -773,6 +773,9 @@ scripts/ci.sh                     everything, about fifteen minutes
 scripts/ci.sh --skip-simulator    the stages that need no simulator
 scripts/ci.sh --profile pull-request
                                   the faster suite used on pull requests
+scripts/ci.sh --profile pull-request-without-release
+                                  the same without packaging, so without the
+                                  host tool's slow optimized build
 scripts/ci.sh --only tests        one stage; --list-stages to see them
 ```
 
