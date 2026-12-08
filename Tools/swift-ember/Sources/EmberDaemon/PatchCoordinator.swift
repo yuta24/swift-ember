@@ -101,6 +101,10 @@ public actor PatchCoordinator {
     /// which is the one stage that grows with the size of the file being
     /// edited.
     private var baselineIndexes: [URL: FileIndex] = [:]
+    /// Functions with a source-location literal in a default argument, per
+    /// file, with the source they were read from. Recomputed only when that
+    /// text changes; most files fail the textual prefilter and cost nothing.
+    private var magicDefaultCallees: [URL: (source: String, callees: [MagicDefaultCallee])] = [:]
     /// What each file has already contributed to this session's patches.
     ///
     /// A carried declaration stays only in the patches, so every later patch
@@ -190,6 +194,7 @@ public actor PatchCoordinator {
         baselines = snapshot.watched.filter { !tests.contains($0.key) }
         excludedSafetyBaselines = snapshot.excluded.filter { !tests.contains($0.key) }
         baselineIndexes = [:]
+        magicDefaultCallees = [:]
         baselineBuildUUIDs = buildUUIDs.map { Set($0) }
         return SourcePreparation(diagnostics: diagnostics, testSources: tests)
     }
@@ -237,6 +242,7 @@ public actor PatchCoordinator {
         let url = url.standardizedFileURL
         guard baselines[url] == nil else { return }
         baselineIndexes.removeValue(forKey: url)
+        magicDefaultCallees.removeValue(forKey: url)
         memories.removeValue(forKey: url)
         unbuiltSources.remove(url)
         for target in Array(deferredTargets.keys) {
@@ -880,6 +886,41 @@ public actor PatchCoordinator {
             }
         }
 
+        // A callee's `#function` default expands at the call site, which for
+        // a patched body is the patch: the generated name, not the caller's.
+        // The literal is not in the edited body, so the index cannot see it;
+        // every watched source is a possible callee, with this batch's files
+        // at their new text.
+        //
+        // Only bodies that differ from the running build are checked. A
+        // remembered body re-emitted from an earlier patch was checked when it
+        // first loaded, and its callees' signatures cannot have changed since
+        // without a rebuild; rechecking it only let a newly added, same-named
+        // function block every later save in the module.
+        let updatedSources = Dictionary(
+            preparedTargets.flatMap(\.changes).map { ($0.url, $0.current) },
+            uniquingKeysWith: { _, new in new })
+        let callees = magicDefaultCallees(updatedSources: updatedSources)
+        for contribution in contributions where !callees.isEmpty {
+            let running = baselineIndexes[contribution.url]
+            let fresh = (contribution.plan.replacements + contribution.plan.carried).filter {
+                running?.patchable[$0.identity]?.body != $0.body
+            }
+            guard let call = MagicDefaultArguments.firstOffendingCall(in: fresh, callees: callees)
+            else { continue }
+            let argument = call.label.map { "`\($0):`" } ?? "its \(call.literal) argument"
+            return .rejected(EmberError(
+                stage: .classify, subject: contribution.url.lastPathComponent,
+                reason: """
+                    \(call.caller) calls \(call.callee) without \(argument), whose default \
+                    is \(call.literal). A default argument is evaluated at the call site, \
+                    which for a reloaded body is the patch, so it would report the \
+                    patch's generated declaration or file instead of this one. Pass \
+                    the argument explicitly and save again, or rebuild.
+                    """,
+                recovery: .editAndRetry))
+        }
+
         // After every source-only filter. A poisoned session should not hide a
         // useful classification error, but no compile or transfer may begin
         // while the process is undescribable.
@@ -1022,6 +1063,26 @@ public actor PatchCoordinator {
             return .rejected(EmberError(stage: .verify, subject: subject,
                                          reason: "unattributed failure: \(error)", recovery: .rebuild))
         }
+    }
+
+    /// Every watched source's magic-default callees, excluded sources
+    /// included: a callee there is still in the running binary and still
+    /// expands its default wherever the patch calls it.
+    private func magicDefaultCallees(updatedSources: [URL: String]) -> [MagicDefaultCallee] {
+        var sources = excludedSafetyBaselines
+        sources.merge(baselines) { _, watched in watched }
+        sources.merge(updatedSources) { _, updated in updated }
+        var all: [MagicDefaultCallee] = []
+        for (url, source) in sources {
+            if let cached = magicDefaultCallees[url], cached.source == source {
+                all += cached.callees
+                continue
+            }
+            let callees = MagicDefaultArguments.callees(in: source)
+            magicDefaultCallees[url] = (source, callees)
+            all += callees
+        }
+        return all
     }
 
     /// A declaration in another file from the running build that can shadow

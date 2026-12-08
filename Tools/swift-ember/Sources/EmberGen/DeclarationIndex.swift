@@ -747,11 +747,11 @@ public enum DeclarationIndexer {
     /// patch's own file. Nothing warns, and the wrong value lands in exactly
     /// the code that exists to say where you are.
     ///
-    /// This catches the literal written in the body. It cannot catch one
-    /// arriving through a callee's default argument, such as
-    /// `func log(_ m: String, function: String = #function)`, which is
-    /// evaluated at the call site and so also expands in the patch. That case
-    /// is recorded in PRD.md section 5 rather than detected.
+    /// This catches the literal written in the body. One arriving through a
+    /// callee's default argument, such as
+    /// `func log(_ m: String, function: String = #function)`, is evaluated at
+    /// the call site and so also expands in the patch. That needs every
+    /// watched source, not this file, and is `MagicDefaultArguments`' job.
     private static func magicLiteral(in node: Syntax) -> String? {
         let finder = MagicLiteralFinder(viewMode: .sourceAccurate)
         finder.walk(node)
@@ -1004,7 +1004,7 @@ private final class OpaqueTypeFinder: SyntaxVisitor {
     }
 }
 
-private final class MagicLiteralFinder: SyntaxVisitor {
+final class MagicLiteralFinder: SyntaxVisitor {
     var found: String?
 
     override func visit(_ node: TokenSyntax) -> SyntaxVisitorContinueKind {

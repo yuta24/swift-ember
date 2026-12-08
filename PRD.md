@@ -308,9 +308,11 @@ Examples:
     source-location literals. They expand against the declaration the patch
     emits rather than the original. A literal reaching the body through a
     callee's *default argument* --- `function: String = #function` --- is
-    evaluated at the call site and expands in the patch too; that one is not
-    detected, and is the one known way a reload can quietly change what a log
-    line says,
+    evaluated at the call site and expands in the patch too. A call that
+    leaves such a default to a watched function is refused as well, matched by
+    name against every watched source. Callees outside the watched sources,
+    such as the standard library's `fatalError`, `precondition` and `assert`,
+    are not checked: those defaults only reach a failure message,
 -   a computed property gaining or losing an accessor.
 
 Safety rule: unknown changes are Tier C.
