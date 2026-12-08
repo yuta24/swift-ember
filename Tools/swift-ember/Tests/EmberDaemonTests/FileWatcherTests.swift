@@ -336,3 +336,49 @@ private func temporaryRoot() throws -> URL {
     await wakeup.wait(for: .milliseconds(50))
     #expect(clock.now - second >= .milliseconds(40))
 }
+
+@Test func theBackstopIsSlowOnlyWhileFileSystemEventsRun() throws {
+    let root = try temporaryRoot()
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let withEvents = FileWatcher(roots: [root])
+    try withEvents.prime()
+    withEvents.start { _ in }
+    defer { withEvents.stop() }
+    #expect(withEvents.isUsingFileSystemEvents)
+    #expect(withEvents.pollingInterval == .seconds(2))
+
+    let withoutEvents = FileWatcher(roots: [root], fileSystemEvents: false)
+    try withoutEvents.prime()
+    withoutEvents.start { _ in }
+    defer { withoutEvents.stop() }
+    #expect(withoutEvents.pollingInterval == .milliseconds(150))
+
+    // A backstop never polls more often than the caller asked.
+    let slow = FileWatcher(roots: [root], interval: .seconds(60))
+    try slow.prime()
+    slow.start { _ in }
+    defer { slow.stop() }
+    #expect(slow.pollingInterval == .seconds(60))
+}
+
+@Test func aSaveBetweenPrimingAndStartingIsReportedWithoutWaitingForTheBackstop() async throws {
+    let root = try temporaryRoot()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let source = root.appendingPathComponent("Early.swift")
+
+    // Events off, so only the first scan can see it: FSEvents sometimes
+    // still delivers a write made just before the stream started, which made
+    // this pass without the scan it is about.
+    let watcher = FileWatcher(roots: [root], interval: .seconds(60), fileSystemEvents: false)
+    try watcher.prime()
+    try write("struct Early {}", to: source)
+    let log = ChangeLog()
+    watcher.start { log.append($0) }
+    defer { watcher.stop() }
+
+    let reported = await waitUntil(timeout: .seconds(2)) {
+        log.all.flatMap { $0 }.contains(.init(url: source.standardizedFileURL, kind: .added))
+    }
+    #expect(reported, "the save before start waited for the 60 s interval")
+}

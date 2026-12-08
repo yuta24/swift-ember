@@ -14,9 +14,16 @@ import EmberCore
 ///
 /// FSEvents only decides *when* to scan. Its directory-level events wake the
 /// loop shortly after a save instead of at the next 150 ms tick: measured over
-/// 30 atomic saves, a median of 86 ms (153 ms worst) became 33 ms (36 ms). The
-/// timed poll still runs underneath, so a volume without FSEvents, a dropped
-/// event, or a stream that failed to start leaves detection where it was.
+/// 30 atomic saves, a median of 86 ms (153 ms worst) became 33 ms (36 ms).
+///
+/// The timed poll stays as a backstop, slowed to `backstopInterval` while the
+/// stream runs. A scan costs time in proportion to the tree --- measured in
+/// a release build, 27 ms for 2,000 files and 139 ms for 10,000 --- so at
+/// 150 ms the poll alone kept half a core busy on the larger tree; at 2 s it
+/// is about 6%. It is not removed: a network or VM-shared volume can start a
+/// stream that then delivers nothing, and without the poll a save there would
+/// never be seen and nothing would say why. A stream that fails to start
+/// keeps the 150 ms interval, as before FSEvents.
 public final class FileWatcher: @unchecked Sendable {
     public struct ScanFailure: Error, Equatable, Sendable, CustomStringConvertible {
         public let problems: [String]
@@ -50,6 +57,7 @@ public final class FileWatcher: @unchecked Sendable {
     private let roots: [URL]
     private let sourceFilter: SourcePathFilter
     private let interval: Duration
+    private let backstopInterval: Duration
     private let usesFileSystemEvents: Bool
     private let lock = NSLock()
     private var stamps: [URL: SourceFileStamp] = [:]
@@ -62,12 +70,21 @@ public final class FileWatcher: @unchecked Sendable {
         excluding excluded: [URL] = [],
         excludingFiles files: [URL] = [],
         interval: Duration = .milliseconds(150),
+        backstopInterval: Duration = .seconds(2),
         fileSystemEvents: Bool = true
     ) {
         self.roots = roots
         self.sourceFilter = SourcePathFilter(excluding: excluded, excludingFiles: files)
         self.interval = interval
+        self.backstopInterval = backstopInterval
         self.usesFileSystemEvents = fileSystemEvents
+    }
+
+    /// How long the loop waits between scans when nothing wakes it:
+    /// `backstopInterval` while FSEvents runs, `interval` otherwise. Never
+    /// shorter than `interval`.
+    public var pollingInterval: Duration {
+        isUsingFileSystemEvents ? max(interval, backstopInterval) : interval
     }
 
     /// Whether FSEvents is currently shortening detection. False before
@@ -102,11 +119,16 @@ public final class FileWatcher: @unchecked Sendable {
             }
             lock.withLock { events = stream }
         }
+        // One scan as soon as the loop runs. The stream reports only what
+        // happens after it starts, and the baseline was taken before that; a
+        // save in between would otherwise wait for the slowed backstop.
+        wakeup.signal()
+        let pause = pollingInterval
         task = Task.detached { [weak self] in
             guard let self else { return }
             var reportedFailure: ScanFailure?
             while !Task.isCancelled {
-                await self.wakeup.wait(for: self.interval)
+                await self.wakeup.wait(for: pause)
                 if Task.isCancelled { break }
 
                 do {
