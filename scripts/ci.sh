@@ -206,18 +206,16 @@ with_timeout() {
 }
 
 run_tests() {
-    # Serially. Several test targets wait synchronously for compiler, SwiftPM
-    # and fixture processes, and each wait holds a cooperative-pool thread. A
-    # hosted runner has three, so in parallel a test that measures time can
-    # sit unscheduled for 30 to 50 s behind them and fail -- tried, and 1 to 6
-    # such tests failed on every runner. (The indefinite stall that first made
-    # this serial was a separate deadlock, fixed: with the pool held to one
-    # thread the parallel suite still runs to the end.)
+    # In parallel. It ran serially because tests that wait synchronously on
+    # compilers held the cooperative pool's threads -- three on a hosted
+    # runner -- and tests that measure time sat unscheduled for 30 to 50 s.
+    # Those waits now run on threads of their own: the patch coordinator has
+    # its own queue, and the end-to-end and fixture compiles go through
+    # awaitBlocking. Serial took 95 s on a laptop where parallel takes 30 s.
     #
     # The limit is for whatever stall comes next. Without it a hang held the
     # runner for the job's six hours and said nothing about where it was.
-    with_timeout "${EMBER_TEST_TIMEOUT:-900}" \
-        swift test --package-path "$TOOL_PACKAGE" --no-parallel
+    with_timeout "${EMBER_TEST_TIMEOUT:-900}" swift test --package-path "$TOOL_PACKAGE"
 }
 
 check_release_assets() {

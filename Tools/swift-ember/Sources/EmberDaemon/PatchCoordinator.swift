@@ -9,6 +9,20 @@ import EmberGen
 /// DESIGN.md section 4.3. The runtime's only decision is whether `dlopen`
 /// worked.
 public actor PatchCoordinator {
+    /// The actor runs on a queue of its own, not on Swift concurrency's
+    /// cooperative pool. Its work waits synchronously on `swiftc`, `xcrun`
+    /// and the runtime for seconds at a time, and on the pool each wait holds
+    /// one of only as many threads as the machine has cores: on a three-core
+    /// runner, three coordinators compiling left nothing to run the IPC
+    /// server, the watcher, or anything else that was only awaiting. A serial
+    /// dispatch queue keeps the actor's one-at-a-time guarantee and gets its
+    /// thread from GCD, which adds threads when one blocks.
+    private let queue = DispatchSerialQueue(label: "dev.swift-ember.patch-coordinator")
+
+    public nonisolated var unownedExecutor: UnownedSerialExecutor {
+        queue.asUnownedSerialExecutor()
+    }
+
     private struct PreparedChange: Sendable {
         let url: URL
         let current: String

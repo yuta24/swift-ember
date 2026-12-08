@@ -17,12 +17,12 @@ import EmberGen
 /// already pinned on the Simulator by `fixtures/run.sh --platform simulator`,
 /// and building for the host keeps a full pass in seconds rather than minutes.
 enum Loop {
-    struct Outcome {
+    struct Outcome: Sendable {
         var before: [String]
         var after: [String]
     }
 
-    struct ModuleEdit {
+    struct ModuleEdit: Sendable {
         let module: String
         let baseline: String
         let current: String
@@ -34,6 +34,36 @@ enum Loop {
             self.current = current
             self.flags = flags
         }
+    }
+
+    // The entry points run the pipeline on a thread of their own. Each one
+    // waits on the compiler for seconds, and as plain synchronous tests they
+    // held the cooperative pool's threads -- three on a CI runner -- while the
+    // daemon tests that measure time waited to be scheduled.
+
+    static func run(baseline: String, current: String) async throws -> Outcome {
+        try await awaitBlocking { try runBlocking(baseline: baseline, current: current) }
+    }
+
+    static func runAtomic(baselines: [String], currents: [String]) async throws -> Outcome {
+        try await awaitBlocking { try runAtomicBlocking(baselines: baselines, currents: currents) }
+    }
+
+    static func runCrossModuleAtomic(_ edits: [ModuleEdit]) async throws -> Outcome {
+        try await awaitBlocking { try runCrossModuleAtomicBlocking(edits) }
+    }
+
+    static func runAtomicGenerations(_ versions: [[String]]) async throws -> [String] {
+        try await awaitBlocking { try runAtomicGenerationsBlocking(versions) }
+    }
+
+    static func runGenerations(_ versions: [String]) async throws -> [String] {
+        try await awaitBlocking { try runGenerationsBlocking(versions) }
+    }
+
+    static func compileOnly(baseline: String, plan: PatchPlan,
+                            imports: [String] = []) async throws -> CompiledPatch {
+        try await awaitBlocking { try compileOnlyBlocking(baseline: baseline, plan: plan, imports: imports) }
     }
 
     private static var repoRoot: URL {
@@ -55,7 +85,7 @@ enum Loop {
     /// The process is started fresh for each generation rather than kept alive,
     /// because what is under test here is the generator, not state preservation
     /// -- `examples/CounterApp` covers that, in a real app.
-    static func run(baseline: String, current: String,
+    private static func runBlocking(baseline: String, current: String,
                     sourceLocation: SourceLocation = #_sourceLocation) throws -> Outcome {
         let work = URL(fileURLWithPath: NSTemporaryDirectory())
             .appendingPathComponent("ember-e2e-\(UUID().uuidString)")
@@ -101,7 +131,7 @@ enum Loop {
     /// This is the production shape: private imports remain file-scoped, the
     /// compiler sees cross-file carried declarations, and dyld receives one
     /// image rather than a sequence that cannot be rolled back.
-    static func runAtomic(baselines: [String], currents: [String]) throws -> Outcome {
+    private static func runAtomicBlocking(baselines: [String], currents: [String]) throws -> Outcome {
         precondition(!baselines.isEmpty && baselines.count == currents.count)
         let work = URL(fileURLWithPath: NSTemporaryDirectory())
             .appendingPathComponent("ember-e2e-atomic-\(UUID().uuidString)")
@@ -159,7 +189,7 @@ enum Loop {
     /// compiles each module's replacement under its own patch-module context,
     /// and links all resulting objects into one image. This is the research
     /// gate for cross-module atomicity: dyld sees one load or no load.
-    static func runCrossModuleAtomic(_ edits: [ModuleEdit]) throws -> Outcome {
+    private static func runCrossModuleAtomicBlocking(_ edits: [ModuleEdit]) throws -> Outcome {
         precondition(edits.count > 1)
         let work = URL(fileURLWithPath: NSTemporaryDirectory())
             .appendingPathComponent("ember-e2e-cross-module-\(UUID().uuidString)")
@@ -236,7 +266,7 @@ enum Loop {
     /// Each generation includes the changed files plus every contribution the
     /// earlier images left resident, matching the coordinator's module-wide
     /// carry behavior.
-    static func runAtomicGenerations(_ versions: [[String]]) throws -> [String] {
+    private static func runAtomicGenerationsBlocking(_ versions: [[String]]) throws -> [String] {
         precondition(versions.count >= 2 && !versions[0].isEmpty)
         precondition(versions.allSatisfy { $0.count == versions[0].count })
         let work = URL(fileURLWithPath: NSTemporaryDirectory())
@@ -328,7 +358,7 @@ enum Loop {
     /// naming a declaration an earlier patch had carried --- extract a helper,
     /// then keep tuning the caller, the most ordinary loop there is --- shipped
     /// broken. Everything single-generation passed.
-    static func runGenerations(_ versions: [String],
+    private static func runGenerationsBlocking(_ versions: [String],
                                sourceLocation: SourceLocation = #_sourceLocation) throws -> [String] {
         precondition(versions.count >= 2, "a run needs a baseline and at least one edit")
         let work = URL(fileURLWithPath: NSTemporaryDirectory())
@@ -377,7 +407,7 @@ enum Loop {
         return try execute(binary, arguments: images)
     }
 
-    struct CompiledPatch {
+    struct CompiledPatch: Sendable {
         var work: URL
         var image: URL
     }
@@ -386,7 +416,7 @@ enum Loop {
     ///
     /// For checks about the *artifact* rather than about what it does when
     /// loaded --- the shape of its replacement section, say.
-    static func compileOnly(baseline: String, plan: PatchPlan,
+    private static func compileOnlyBlocking(baseline: String, plan: PatchPlan,
                             imports: [String] = []) throws -> CompiledPatch {
         let work = URL(fileURLWithPath: NSTemporaryDirectory())
             .appendingPathComponent("ember-section-\(UUID().uuidString)")
@@ -558,9 +588,9 @@ enum Loop {
 /// carried-declaration cases assert the same shape, and two copies would drift.
 func expectReload(_ baseline: String, _ current: String,
                   before expectedBefore: [String], after expectedAfter: [String],
-                  sourceLocation: SourceLocation = #_sourceLocation) {
+                  sourceLocation: SourceLocation = #_sourceLocation) async {
     do {
-        let outcome = try Loop.run(baseline: baseline, current: current)
+        let outcome = try await Loop.run(baseline: baseline, current: current)
         #expect(outcome.before == expectedBefore.map { "g0: \($0)" }, sourceLocation: sourceLocation)
         #expect(outcome.after.suffix(expectedAfter.count) == expectedAfter.map { "g1: \($0)" }[...],
                 "full output: \(outcome.after)", sourceLocation: sourceLocation)
