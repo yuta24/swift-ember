@@ -182,16 +182,18 @@ with_timeout() {
 }
 
 run_tests() {
-    # In parallel again. The suite ran serially from September because it
-    # stalled on hosted runners; the stall was a deadlock in the patch
-    # compiler's pipe reading, which starved Dispatch's global queues, and it
-    # is fixed. With the cooperative pool held to one thread
-    # (LIBDISPATCH_COOPERATIVE_POOL_STRICT=1), the parallel suite still runs
-    # to the end. Serial took 95 s on a laptop where parallel takes 29 s.
+    # Serially. Several test targets wait synchronously for compiler, SwiftPM
+    # and fixture processes, and each wait holds a cooperative-pool thread. A
+    # hosted runner has three, so in parallel a test that measures time can
+    # sit unscheduled for 30 to 50 s behind them and fail -- tried, and 1 to 6
+    # such tests failed on every runner. (The indefinite stall that first made
+    # this serial was a separate deadlock, fixed: with the pool held to one
+    # thread the parallel suite still runs to the end.)
     #
     # The limit is for whatever stall comes next. Without it a hang held the
     # runner for the job's six hours and said nothing about where it was.
-    with_timeout "${EMBER_TEST_TIMEOUT:-900}" swift test --package-path "$TOOL_PACKAGE"
+    with_timeout "${EMBER_TEST_TIMEOUT:-900}" \
+        swift test --package-path "$TOOL_PACKAGE" --no-parallel
 }
 
 check_release_assets() {
