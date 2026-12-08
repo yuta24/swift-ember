@@ -31,6 +31,11 @@ private func apply(_ diff: String, to source: String) -> String {
     return result.joined(separator: "\n") + "\n"
 }
 
+/// Whether the diff inserts the observer at any indentation.
+private func addsObserver(_ text: String) -> Bool {
+    text.split(separator: "\n").contains { $0.hasPrefix("+") && $0.contains("@ObserveEmber") }
+}
+
 private let unannotated = """
 import SwiftUI
 
@@ -139,6 +144,26 @@ struct Screen: View {
     let current = baseline.replacingOccurrences(of: "Text(\"a\")", with: "Text(\"b\")")
     let text = try #require(suggestion(baseline, current))
     #expect(text.contains("Also: end the body with `.emberable()`"))
+    // The type's braces share the line, so inserting after it would put the
+    // property at file scope; that step is described rather than diffed.
+    #expect(!addsObserver(text))
+    #expect(text.contains("Also: add `@ObserveEmber private var ember` inside Screen"))
+}
+
+@Test func aTypeWhoseFirstMemberSharesTheBraceLineIsDescribedInWords() throws {
+    let baseline = """
+    import SwiftUI
+    struct Screen: View { var title = "a"
+        var body: some View {
+            Text(title)
+        }
+    }
+    """
+    let current = baseline.replacingOccurrences(of: "Text(title)", with: "Text(title).bold()")
+    let text = try #require(suggestion(baseline, current))
+    #expect(!addsObserver(text))
+    #expect(text.contains("inside Screen"))
+    #expect(text.contains("+            .emberable()"))
 }
 
 @Test func anUnchangedBodyOrANonSwiftUIRefusalGetsNoSuggestion() {

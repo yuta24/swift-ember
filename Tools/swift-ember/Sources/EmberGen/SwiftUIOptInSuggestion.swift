@@ -64,11 +64,19 @@ public enum SwiftUIOptInSuggestion {
             touched = true
 
             if !finder.observedContexts.contains(body.context) {
-                if let type = finder.types[body.context] {
+                if let type = finder.types[body.context], type.braceEndsLine {
                     let indent = body.inType
                         ? indentation(of: lines, line: body.line)
                         : indentation(of: lines, line: type.line) + "    "
                     insert(["\(indent)@ObserveEmber private var ember"], after: type.braceLine)
+                } else if finder.types[body.context] != nil {
+                    // Inserting after the brace's line would land past a
+                    // closing brace on that same line, outside the type.
+                    notes.append("""
+                        add `@ObserveEmber private var ember` inside \
+                        \(body.context), after its opening brace; put the \
+                        declaration's members on their own lines first
+                        """)
                 } else {
                     notes.append("""
                         add `@ObserveEmber private var ember` to the declaration of \
@@ -130,6 +138,9 @@ public enum SwiftUIOptInSuggestion {
     private struct TypeDeclaration {
         let line: Int
         let braceLine: Int
+        /// Whether nothing but trivia follows the opening brace on its line,
+        /// which is what makes "insert after that line" land inside the type.
+        let braceEndsLine: Bool
     }
 
     private final class Finder: SyntaxVisitor {
@@ -208,7 +219,11 @@ public enum SwiftUIOptInSuggestion {
             inType.append(true)
             types[context.joined(separator: ".")] = TypeDeclaration(
                 line: line(node.positionAfterSkippingLeadingTrivia),
-                braceLine: line(node.memberBlock.leftBrace.positionAfterSkippingLeadingTrivia))
+                braceLine: line(node.memberBlock.leftBrace.positionAfterSkippingLeadingTrivia),
+                braceEndsLine: node.memberBlock.leftBrace.nextToken(viewMode: .sourceAccurate)
+                    .map { line($0.positionAfterSkippingLeadingTrivia)
+                        > line(node.memberBlock.leftBrace.positionAfterSkippingLeadingTrivia) }
+                    ?? false)
             return .visitChildren
         }
 
