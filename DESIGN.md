@@ -744,11 +744,19 @@ so it displaces nothing and changes no layout.
     `#column`, or `#dsohandle`. These expand against the declaration the
     patch emits, not the one in the source: measured, `#function` in a
     replaced body reported `ember_g1_label____()`. Nothing warns, and the
-    wrong value lands in the code that exists to say where you are. Only the
-    literal written in the body is detected; one arriving through a callee's
-    default argument, as in `func log(_ m: String, function: String =
-    #function)`, is evaluated at the call site and so also expands in the
-    patch. That case is a known limitation rather than a refusal,
+    wrong value lands in the code that exists to say where you are. A literal
+    arriving through a callee's default argument, as in `func log(_ m:
+    String, function: String = #function)`, is evaluated at the call site and
+    so also expands in the patch. The coordinator refuses a patch whose
+    emitted bodies call such a function without passing that argument. The
+    callee is matched by name against every watched source, excluded ones
+    included, so a same-named function without the default is refused too.
+    Not covered: callees outside the watched sources (the standard library's
+    `fatalError`, `precondition` and `assert` among them), initializer
+    calls that do not spell the type (`.init(...)`, `Self(...)`,
+    `self.init`, `super.init`), subscripts, and local functions. Only bodies
+    that differ from the running build are checked; a body re-emitted from an
+    earlier patch was checked when it first loaded,
 -   a computed property gaining or losing an accessor. `var v: Int` reads the
     same either way, so this looked like a body change: the patch loaded,
     reported a reload, and the new setter was dead, because the original key

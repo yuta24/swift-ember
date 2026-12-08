@@ -27,9 +27,11 @@ Rebuild for these changes.
 - Opaque result types (`some P`), apart from the opted-in SwiftUI case above.
   An unannotated SwiftUI `body` requires a rebuild.
 - Source-location literals written directly in the changed body, such as
-  `#function`, `#file`, `#line`, and `#dsohandle`. Source-location literals in
-  a callee's default argument can escape this detection and report the
-  generated patch location.
+  `#function`, `#file`, `#line`, and `#dsohandle`, and calls that leave such a
+  literal to a default argument of a function in the watched sources (a
+  `log(_:function:)` helper, for example). Passing the argument explicitly
+  makes the body reloadable. Defaults of functions outside the watched sources,
+  such as `fatalError` and `precondition`, are not checked.
 
 A single poll can group multiple saves into an atomic patch, including
 changes across watched modules. A classification or compilation failure can
