@@ -157,10 +157,33 @@ build_package() {
 # seconds. Written out rather than taken from timeout(1), which macOS did not
 # ship until recently, and which stops only the process it started: an orphaned
 # test runner would keep the job waiting anyway.
-kill_tree() {
+#
+# The tree is listed before anything is signalled: once a parent exits, its
+# children belong to launchd and can no longer be found from it. Whatever
+# outlives TERM by ten seconds gets KILL, because a stalled process that
+# ignores TERM is exactly the one this is for.
+descendants() {
     local child
-    for child in $(pgrep -P "$1"); do kill_tree "$child"; done
-    kill -TERM "$1" 2>/dev/null
+    for child in $(pgrep -P "$1"); do
+        echo "$child"
+        descendants "$child"
+    done
+}
+
+stop_tree() {
+    local pids pid
+    pids="$1 $(descendants "$1")"
+    kill -TERM $pids 2>/dev/null
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        for pid in $pids; do
+            kill -0 "$pid" 2>/dev/null && break
+            pid=""
+        done
+        [ -z "$pid" ] && return 0
+        sleep 1
+    done
+    kill -KILL $pids 2>/dev/null
+    return 0
 }
 
 with_timeout() {
@@ -171,12 +194,13 @@ with_timeout() {
     (
         sleep "$limit"
         echo "timed out after ${limit}s, stopping: $*" >&2
-        kill_tree "$pid"
+        stop_tree "$pid"
     ) &
     watchdog=$!
     wait "$pid"
     status=$?
-    kill_tree "$watchdog"
+    # Its pending sleep too, or the job waits on it holding the log's pipe.
+    kill -TERM $watchdog $(descendants "$watchdog") 2>/dev/null
     wait "$watchdog" 2>/dev/null
     return "$status"
 }
