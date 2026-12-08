@@ -215,14 +215,31 @@ public enum MagicDefaultArguments {
                 guard member.declName.baseName.tokenKind == .keyword(.`init`) else {
                     return member.declName.baseName.text
                 }
-                // `Logger.init(...)` is the type's initializer; `.init`,
+                // `Logger.init(...)` is the type's initializer, and so are
+                // `Outer.Logger.init(...)` and `Box<Int>.init(...)`; `.init`,
                 // `self.init` and `super.init` name no type here.
-                guard let base = member.base?.as(DeclReferenceExprSyntax.self),
-                      case .identifier = base.baseName.tokenKind else { return nil }
-                return base.baseName.text
+                return member.base.flatMap(typeName)
             }
             if let specialized = expression.as(GenericSpecializationExprSyntax.self) {
                 return calledName(specialized.expression)
+            }
+            return nil
+        }
+
+        /// The type a `.init` is called on, by the name its declaration
+        /// records: `Box`, `Outer.Box`, `Box<Int>`. Nil for `self`, `super`
+        /// and `Self`, which are keywords rather than identifiers.
+        static func typeName(_ expression: ExprSyntax) -> String? {
+            if let reference = expression.as(DeclReferenceExprSyntax.self) {
+                guard case .identifier = reference.baseName.tokenKind else { return nil }
+                return reference.baseName.text
+            }
+            if let member = expression.as(MemberAccessExprSyntax.self) {
+                guard case .identifier = member.declName.baseName.tokenKind else { return nil }
+                return member.declName.baseName.text
+            }
+            if let specialized = expression.as(GenericSpecializationExprSyntax.self) {
+                return typeName(specialized.expression)
             }
             return nil
         }

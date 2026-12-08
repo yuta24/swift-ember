@@ -118,3 +118,12 @@ private func offence(in body: String, callees: String = logger) throws -> MagicD
     #expect(MagicDefaultArguments.firstOffendingCall(
         in: declarations, callees: MagicDefaultArguments.callees(in: logger)) == nil)
 }
+
+@Test func aQualifiedOrSpecializedInitializerCallIsFound() throws {
+    #expect(try offence(in: "_ = Box<Int>.init(3)")?.callee == "Box.init(_:line:)")
+    #expect(try offence(in: "_ = Box<Int>(3)")?.callee == "Box.init(_:line:)")
+    #expect(try offence(in: "_ = App.Box.init(3)")?.callee == "Box.init(_:line:)")
+    #expect(try offence(in: "_ = App.Tracer(\"t\")")?.literal == "#fileID")
+    // Still not a type: these name whichever initializer the context picks.
+    #expect(try offence(in: "let b: Box<Int> = .init(3); _ = b") == nil)
+}
