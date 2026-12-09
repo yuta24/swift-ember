@@ -56,18 +56,29 @@ jobs:
             | sed -n 's/.*Apple Swift version \([0-9][0-9.]*\).*/\1/p' | head -1)"
           test -n "$version" || { echo "could not read a Swift version"; exit 1; }
           echo "SWIFT_VERSION=$version" >> "$GITHUB_ENV"
+          echo "IMAGE_VERSION=${ImageVersion:-unknown}" >> "$GITHUB_ENV"
 
       # Keyed on the compiler as well as the manifest. Modules built by one
       # toolchain are not reusable by another, and a cache that ignores that
       # produces failures nobody can reproduce.
+      #
+      # And on the runner image. actions/cache saves nothing when the key
+      # matched exactly, so a key that outlives an image keeps restoring a
+      # build made on the old one. SwiftPM rebuilds most of that build: the
+      # caches made on 19 to 21 November were still the ones restored three
+      # weeks later, and the debug build of the tool went from 18 s to 75 s
+      # as images moved. The restore keys do not reach across images either:
+      # on a new image the first run builds from nothing and saves, and the
+      # runs after it start from that. ImageVersion is set on every hosted
+      # image; if it were missing the key would only stop tracking images.
       - name: Cache the package build
         uses: actions/cache@v6
         with:
           path: |
             .build
             Tools/swift-ember/.build
-          key: ${{ matrix.runner }}-swift${{ env.SWIFT_VERSION }}-${{ hashFiles('Package.swift', 'Tools/swift-ember/Package.swift', 'Tools/swift-ember/Package.resolved') }}
-          restore-keys: ${{ matrix.runner }}-swift${{ env.SWIFT_VERSION }}-
+          key: ${{ matrix.runner }}-image${{ env.IMAGE_VERSION }}-swift${{ env.SWIFT_VERSION }}-${{ hashFiles('Package.swift', 'Tools/swift-ember/Package.swift', 'Tools/swift-ember/Package.resolved') }}
+          restore-keys: ${{ matrix.runner }}-image${{ env.IMAGE_VERSION }}-swift${{ env.SWIFT_VERSION }}-
 
       # One script, the same one a contributor runs before pushing. Steps that
       # live only in a workflow file cannot be reproduced and cannot be
@@ -141,6 +152,7 @@ jobs:
           test -n "$version" || { echo "could not read a Swift version"; exit 1; }
           echo "DEVELOPER_DIR=$oldest" >> "$GITHUB_ENV"
           echo "SWIFT_VERSION=$version" >> "$GITHUB_ENV"
+          echo "IMAGE_VERSION=${ImageVersion:-unknown}" >> "$GITHUB_ENV"
 
       - name: Cache the package build
         uses: actions/cache@v6
@@ -148,8 +160,8 @@ jobs:
           path: |
             .build
             Tools/swift-ember/.build
-          key: oldest-${{ runner.os }}-${{ runner.arch }}-swift${{ env.SWIFT_VERSION }}-${{ hashFiles('Package.swift', 'Tools/swift-ember/Package.swift', 'Tools/swift-ember/Package.resolved') }}
-          restore-keys: oldest-${{ runner.os }}-${{ runner.arch }}-swift${{ env.SWIFT_VERSION }}-
+          key: oldest-${{ runner.os }}-${{ runner.arch }}-image${{ env.IMAGE_VERSION }}-swift${{ env.SWIFT_VERSION }}-${{ hashFiles('Package.swift', 'Tools/swift-ember/Package.swift', 'Tools/swift-ember/Package.resolved') }}
+          restore-keys: oldest-${{ runner.os }}-${{ runner.arch }}-image${{ env.IMAGE_VERSION }}-swift${{ env.SWIFT_VERSION }}-
 
       - name: Run the pull request suite
         if: github.event_name == 'pull_request'
