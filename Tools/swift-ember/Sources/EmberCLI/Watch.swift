@@ -12,10 +12,11 @@ public enum Watch {
         rebuildDirectory: URL? = nil,
         rebuildTimeout: TimeInterval = 300,
         json: Bool = false,
+        eventLog: URL? = nil,
         startupProgress: Lifecycle.StartupProgress? = nil,
         onReady: ((SimulatorSelection?) throws -> Void)? = nil
     ) async throws {
-        let output = WatchOutput(json: json)
+        let output = WatchOutput(json: json, eventLog: eventLog.flatMap(WatchOutput.eventLog(appendingTo:)))
         let startupProgress = json ? nil : startupProgress
         startupProgress?.report("checking build product")
         try validatePhysicalDevice(originalContext)
@@ -272,6 +273,10 @@ public enum Watch {
 
         var removalGuard = RemovalGuard()
 
+        func willRebuild(_ failure: EmberError) -> Bool {
+            rebuildCommand != nil && RebuildCommand.shouldRun(for: failure)
+        }
+
         func recoverByRebuilding(_ failure: EmberError) async -> Bool {
             guard RebuildCommand.shouldRun(for: failure),
                   let rebuildCommand else { return false }
@@ -391,7 +396,7 @@ public enum Watch {
                 guardedBatch.append(change)
             }
             if let error = removalGuard.check(guardedBatch) {
-                output.report(.rejection(error)) {
+                output.report(.rejection(error, rebuilding: willRebuild(error))) {
                     print("")
                     print(error.description)
                     print("")
@@ -408,7 +413,7 @@ public enum Watch {
                 case .ignored:
                     continue
                 case .rejected(let error):
-                    output.report(.rejection(error)) {
+                    output.report(.rejection(error, rebuilding: willRebuild(error))) {
                         print("")
                         print(error.description)
                         print("")

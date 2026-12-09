@@ -50,9 +50,11 @@ signing team. Keep the device unlocked and the app foreground-runnable.
 ## Startup and stop
 
 `status` resolves the build context and reports the daemon PID, target, binary,
-sources, and the running Simulator watcher's UDID. `start` prints
-`started            pid …` or `already running pid …`, the exact `log` path,
-and the selected Simulator UDID. A successful start means the watcher is listening.
+sources, and the running Simulator watcher's UDID. `start --json` prints
+`type` (`started` or `already_running`), the watcher `pid`, the exact `log`
+path, the `events` file, the `cursor` for the first `wait`, and the selected
+Simulator UDID. Without `--json` it prints the same as text, without the
+cursor. `status --json` reports the current `cursor` too. A successful start means the watcher is listening.
 Use the actual printed path in a separate Bash call, for example
 `tail -n 40 '/absolute/path/from/start.log'`.
 Wait for the accepted runtime connection before editing. If you see
@@ -96,7 +98,7 @@ other running.
 - Use one Simulator or device per worktree or agent. Give each worktree its
   own DerivedData. Install each build only on its own Simulator.
 - Pass the same `--simulator 'SIMULATOR_UDID'` to `doctor`, `status`, `start`,
-  and `stop`, even when only one Simulator is booted.
+  `wait`, and `stop`, even when only one Simulator is booted.
 - Choose a Simulator that no other session is using. If you cannot tell,
   ask the user which one to use.
 - Before editing, compare the PID in the watcher log's

@@ -866,23 +866,41 @@ private func withConfiguration(
     }
 }
 
-@Test(arguments: ["status", "start", "watch"])
+@Test(arguments: ["status", "start", "watch", "doctor", "wait"])
 func jsonIsOptInForSupportedCommands(command: String) throws {
     #expect(try parse(command).json == false)
     #expect(try parse(command, "--json").json)
     #expect(try parse("--json", command).json)
 }
 
-@Test(arguments: [[], ["init"], ["doctor"], ["stop"], ["xcode", "prepare"], ["xcode", "record"],
+@Test(arguments: [[], ["init"], ["stop"], ["xcode", "prepare"], ["xcode", "record"],
                   ["xcode", "start"], ["xcode", "stop"]])
 func otherCommandsRejectJSON(command: [String]) {
     do {
         _ = try Options.parse(command + ["--json"])
         Issue.record("an unsupported command accepted --json")
     } catch let error as Options.ParseError {
-        #expect(error.description == "--json requires status, start or watch")
+        #expect(error.description == "--json requires status, start, watch, doctor or wait")
     } catch {
         Issue.record("unexpected error: \(error)")
+    }
+}
+
+@Test func doctorJSONIsNotForTheReleaseCheck() {
+    #expect(throws: Options.ParseError.self) { _ = try Options.parse(["doctor", "--release", "--json"]) }
+}
+
+@Test func waitTakesACursorAndATimeoutAndNothingElseDoes() throws {
+    let wait = try Options.parse(["wait", "--after", "42:7", "--timeout", "5", "--no-config"])
+    #expect(wait.command == .wait)
+    #expect(wait.waitCursor == EventCursor(pid: 42, seq: 7))
+    #expect(wait.waitTimeout == 5)
+    let defaults = try Options.parse(["wait", "--no-config"])
+    #expect(defaults.waitCursor == nil)
+    #expect(defaults.waitTimeout == 60)
+    for bad in [["wait", "--after", "seven"], ["wait", "--timeout", "0"], ["wait", "--timeout", "nan"],
+                ["status", "--after", "1:1"], ["start", "--timeout", "5"]] {
+        #expect(throws: Options.ParseError.self, "\(bad)") { _ = try Options.parse(bad + ["--no-config"]) }
     }
 }
 

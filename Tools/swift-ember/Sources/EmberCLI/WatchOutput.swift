@@ -156,7 +156,9 @@ enum WatchEvent {
     case connectionRefused(processId: Int32?, message: String)
     case disconnected
     case reloaded(ReloadReport)
-    case rebuildRequired(EmberError)
+    /// `rebuilding` says the watcher is about to run its rebuild command for
+    /// this rejection, so `rebuild_completed` or `rebuild_failed` follows.
+    case rebuildRequired(EmberError, rebuilding: Bool = false)
     case error(EmberError)
     case sessionUncertain(EmberError)
     case warning(String)
@@ -165,8 +167,8 @@ enum WatchEvent {
     case rebuildFailed(String)
     case stopped
 
-    static func rejection(_ error: EmberError) -> Self {
-        error.recovery == .rebuild ? .rebuildRequired(error) : .error(error)
+    static func rejection(_ error: EmberError, rebuilding: Bool = false) -> Self {
+        error.recovery == .rebuild ? .rebuildRequired(error, rebuilding: rebuilding) : .error(error)
     }
 }
 
@@ -174,11 +176,15 @@ private struct WatchLine: Encodable {
     let event: WatchEvent
     let seq: UInt64
     let at: Date
+    /// The writing watcher's pid, in the event file only. A restart reuses
+    /// the file's path, and `wait` must not take one watcher's events for
+    /// another's.
+    var watcher: Int32? = nil
 
     private enum Key: String, CodingKey {
         case v, type, seq, at
         case sourceRoots, buildOutputPaths, port, simulator, device
-        case processId, bundleIdentifier, message, directory
+        case processId, bundleIdentifier, message, directory, rebuilding, watcher
     }
 
     func encode(to encoder: any Encoder) throws {
@@ -186,6 +192,7 @@ private struct WatchLine: Encodable {
         try fields.encode(CLIJSON.version, forKey: .v)
         try fields.encode(seq, forKey: .seq)
         try fields.encode(at, forKey: .at)
+        try fields.encodeIfPresent(watcher, forKey: .watcher)
         let type: String
         switch event {
         case .started(let sourceRoots, let buildOutputPaths, let port, let simulator, let device):
@@ -208,9 +215,10 @@ private struct WatchLine: Encodable {
         case .reloaded(let report):
             type = "reloaded"
             try report.encode(to: encoder)
-        case .rebuildRequired(let error):
+        case .rebuildRequired(let error, let rebuilding):
             type = "rebuild_required"
             try error.encode(to: encoder)
+            if rebuilding { try fields.encode(true, forKey: .rebuilding) }
         case .error(let error):
             type = "error"
             try error.encode(to: encoder)
@@ -239,20 +247,31 @@ private struct WatchLine: Encodable {
 final class WatchOutput: @unchecked Sendable {
     let json: Bool
     private let writeLine: @Sendable (Data) -> Void
+    /// The background watcher's event file. It receives every event whether
+    /// or not stdout is JSON, numbered from the same sequence.
+    private let eventLog: (@Sendable (Data) -> Void)?
     private let lock = NSLock()
     private var sequence: UInt64 = 0
     private var stopped = false
 
-    init(json: Bool, writeLine: @escaping @Sendable (Data) -> Void = CLIJSON.writeToStdout) {
+    init(json: Bool, eventLog: (@Sendable (Data) -> Void)? = nil,
+         writeLine: @escaping @Sendable (Data) -> Void = CLIJSON.writeToStdout) {
         self.json = json
+        self.eventLog = eventLog
         self.writeLine = writeLine
     }
 
+    /// Appends to `url`, which the launching `start` has already truncated.
+    static func eventLog(appendingTo url: URL) -> (@Sendable (Data) -> Void)? {
+        let descriptor = open(url.path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0o644)
+        guard descriptor >= 0 else { return nil }
+        let file = EventFile(FileHandle(fileDescriptor: descriptor, closeOnDealloc: true))
+        return { line in file.write(line) }
+    }
+
     func report(_ event: @autoclosure () -> WatchEvent, human: () -> Void = {}) {
-        guard json else {
-            human()
-            return
-        }
+        if !json { human() }
+        guard json || eventLog != nil else { return }
         lock.withLock {
             guard !stopped else { return }
             write(event())
@@ -278,7 +297,7 @@ final class WatchOutput: @unchecked Sendable {
     }
 
     func finish() {
-        guard json else { return }
+        guard json || eventLog != nil else { return }
         lock.withLock {
             guard !stopped else { return }
             write(.stopped)
@@ -288,6 +307,39 @@ final class WatchOutput: @unchecked Sendable {
 
     private func write(_ event: WatchEvent) {
         sequence += 1
-        CLIJSON.write(WatchLine(event: event, seq: sequence, at: Date()), to: writeLine)
+        let line = WatchLine(event: event, seq: sequence, at: Date())
+        if json { CLIJSON.write(line, to: writeLine) }
+        if let eventLog {
+            var logged = line
+            logged.watcher = getpid()
+            CLIJSON.write(logged, to: eventLog)
+        }
+    }
+}
+
+/// The event file's writes. A failed one is said once on stderr -- the text
+/// log -- and may have left part of a line, so the next write starts a fresh
+/// line rather than gluing an event onto the fragment where neither parses.
+private final class EventFile: @unchecked Sendable {
+    private let handle: FileHandle
+    private let lock = NSLock()
+    private var broken = false
+    private var reported = false
+
+    init(_ handle: FileHandle) { self.handle = handle }
+
+    func write(_ line: Data) {
+        lock.withLock {
+            do {
+                if broken { try handle.write(contentsOf: Data([0x0a])) }
+                try handle.write(contentsOf: line)
+                broken = false
+            } catch {
+                broken = true
+                guard !reported else { return }
+                reported = true
+                FileHandle.standardError.write(Data("cannot write the event file: \(error)\n".utf8))
+            }
+        }
     }
 }

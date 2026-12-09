@@ -41,6 +41,9 @@ struct StartDocument: Encodable {
     let type: Kind
     let pid: Int32
     let log: String
+    let events: String
+    /// Pass to `wait --after` to wait for the first save after this point.
+    let cursor: String?
     let simulator: String?
     let warning: String?
 }
@@ -51,12 +54,14 @@ struct StatusDocument: Encodable {
         let pid: Int32?
         let simulator: String?
         let warning: String?
+        let cursor: String?
     }
 
     struct SessionPaths: Encodable {
         let record: String
         let context: String
         let log: String
+        let events: String
         let patches: String
         let lock: String
 
@@ -64,6 +69,7 @@ struct StatusDocument: Encodable {
             record = session.recordURL.path
             context = session.contextURL.path
             log = session.logURL.path
+            events = session.eventsURL.path
             patches = session.patchURL.path
             lock = session.lockURL.path
         }
@@ -116,7 +122,10 @@ struct StatusDocument: Encodable {
 
     init(running: Lifecycle.RunningSession?, session: Lifecycle.Session, context: BuildContext, options: Options) {
         daemon = Daemon(running: running != nil, pid: running?.pid,
-                        simulator: running?.simulatorIdentifier, warning: running?.simulatorWarning)
+                        simulator: running?.simulatorIdentifier, warning: running?.simulatorWarning,
+                        cursor: running.flatMap {
+                            EventLogReader.cursor(pid: $0.pid, events: $0.session.eventsURL)?.description
+                        })
         self.session = SessionPaths(session)
         self.context = Context(context)
         let directory = options.rebuildCommand == nil ? nil : options.rebuildDirectory

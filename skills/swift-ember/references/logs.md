@@ -1,81 +1,72 @@
 # Reading save results
 
-For `start`, read the file it prints on the `log` line. The file is
-`.ember/logs/<scheme-or-context>-<session-hash>.log` beside the Xcode
-project, workspace, or context file. Its stdout and stderr include startup,
-runtime connections, patch acknowledgements, and diagnostic blocks.
-`watch` emits the same save results to its terminal.
+Read save results with `swift-ember wait`, not the log. The background watcher
+writes every event as JSON to `.ember/logs/<session>.events.ndjson`. `wait`
+reads that file and prints one JSON object per save. The text log at the `log`
+path from `start` still holds startup progress, connections, and the full
+human-readable blocks.
 
 ## Wait for a save
 
-Run each code block in its own Claude Code Bash call, from the same working
-directory. Before editing, replace the example log path with the exact path
-printed by `start`. This records the path and first unread line for the next
-call. Keep the cursor in the `.ember` directory that holds the log, which is
-beside the project, workspace, or context file. Use an absolute path, and a
-separate cursor file for each concurrent session.
+`start --json` prints a `cursor`, such as `"cursor":"81234:5"`. It marks the
+last event the watcher had written. Save one coherent edit. Then, in one Bash
+call, wait for the result with the same target arguments as `start`:
 
-```bash
-(
-  log='/absolute/path/from/start.log'
-  cursor='/absolute/path/to/.ember/claude-save.cursor'
-  count=$(wc -l < "$log") || exit 1
-  mkdir -p "$(dirname "$cursor")" || exit 1
-  printf '%s\n%s\n' "$log" "$((count + 1))" > "$cursor"
-)
+```sh
+swift-ember wait --after '81234:5' --project App.xcodeproj --scheme App \
+  --configuration Debug --simulator 'SIMULATOR_UDID' --derived-data-path .build-xcode
 ```
 
-Save one coherent edit. Then run the entire block below in one Bash call.
-The cursor path must match the previous call. The loop checks only lines
-written after that cursor, waits up to 30 seconds, and exits as soon as it
-sees an `Action:` line, `Not patching:`, or a complete `hot reloaded` block
-ending in the timing total.
+`wait` returns as soon as the watcher reports the save's outcome, or after 60
+seconds (`--timeout <seconds>` changes this). It prints one object:
 
-```bash
-(
-  cursor='/absolute/path/to/.ember/claude-save.cursor'
-  { IFS= read -r log && IFS= read -r first; } < "$cursor" || exit 1
-  deadline=$((SECONDS + 30))
-  while :; do
-    new_lines=$(tail -n "+$first" "$log") || exit 1
-    if grep -Eq '^Action: |^Not patching:' <<< "$new_lines" ||
-       { grep -q '^hot reloaded ' <<< "$new_lines" &&
-         grep -Eq '^total[[:blank:]]+[0-9]+ ms$' <<< "$new_lines"; }; then
-      printf '%s\n' "$new_lines"
-      exit 0
-    fi
-    if (( SECONDS >= deadline )); then
-      printf '%s\n' "$new_lines"
-      printf '%s\n' 'Timed out after 30 seconds without a reload result.' >&2
-      exit 1
-    fi
-    sleep 1
-  done
-)
+```json
+{"v":1,"type":"wait","outcome":"reloaded","cursor":"81234:9","event":{"type":"reloaded",...},"events":[...]}
 ```
 
-A result can be a rejection even when the wait exits 0. Read the printed
-block to classify it. The file watcher polls every 150 ms. Cold compilation,
-large builds, and transfers can exceed the first wait. A timeout can also
-mean there was no effective body change, the file is unwatched, or the
-runtime disconnected. Check the latest `watching …` and connection lines.
-If the same save is still pending, keep the cursor for another bounded wait.
-Record a new cursor before the next save and whenever the watcher restarts.
+| Exit | `outcome` | Meaning |
+| --- | --- | --- |
+| 0 | `reloaded` | The runtime loaded the patch. Read `event` as described under Applied. |
+| 0 | `rebuilt` | An opted-in automatic rebuild relaunched the app with the edit built in. |
+| 2 | `rebuild_required`, `rebuild_failed` | The edit needs a build. See Rejected. |
+| 3 | `error`, `session_uncertain` | The patch was refused or the process can no longer be described. See Rejected. |
+| 4 | `timed_out` | No outcome yet. Run `wait` again with the returned `cursor`. |
+| 5 | `not_running` | No watcher for these target arguments, or it stopped and nothing replaced it. A `reason` means the watcher predates the event file: stop and start it. |
+
+Pass the returned `cursor` to the next `wait`. `events` lists what the watcher
+said before the outcome, such as warnings, a disconnect, or `rebuild_started`.
+When the watcher is replaced, for example by the `xcode start` Build
+post-action after a build, `wait` keeps waiting and reads the new watcher from
+its first event, so the cursor stays valid. A failed source scan appears in
+`events` and does not end the wait; the watcher retries it.
+
+Without `--after`, `wait` starts from the latest event when it runs. That
+misses a result written before the call, so do not use it after saving.
+
+A timeout can also mean there was no effective body change, the file is not
+watched, or the runtime disconnected. Look for a `disconnected` event in
+`events`, and read the last lines of the text log.
 
 ## Applied
 
-`hot reloaded <count> declaration(s) in <ms> ms  (g<number>)` precedes the
-declaration names and a stage timing table. Match the names in the new block to
-the edit. Read any `carried:`, `not verified:`, `refreshed:`, or
-`already ran:` lines. An acknowledgement means the image was loaded. For
-`not verified:`, confirm the behavior directly. For `already ran:`, recreate the
-affected controller if it is per-instance, or build and relaunch for a
-process-wide startup method.
+A `reloaded` event names the replaced declarations in `declarations`, with the
+generation in `generation` and stage timings in `timings`. The text log shows
+the same as `hot reloaded <count> declaration(s) in <ms> ms  (g<number>)`.
+Match the names to the edit. An acknowledgement means the image was loaded.
+Then read the fields that qualify it:
+
+- `carried`: helpers or new declarations the patch brought along.
+- `verified: false`: the runtime could not confirm the replacements, so
+  confirm the behavior directly.
+- `refreshed`: what the runtime redrew so the edit shows.
+- `oneShot`: methods that already ran. For `scope: "instance"`, recreate the
+  affected controller. For `scope: "process"`, build and relaunch.
 
 ## Rejected or rebuild required
 
-Read the whole block, starting with the stage and subject. The reason can span
-multiple lines.
+The event carries `stage`, `subject`, `reason`, `recovery`, and sometimes a
+`suggestion`. The text log prints the same block, starting with the stage and
+subject. The reason can span multiple lines.
 
 | Stage | Where to look |
 | --- | --- |
@@ -85,7 +76,10 @@ multiple lines.
 | `[TRANSFER]`, `[LOAD]` | Delivery or loading the image into the running app |
 | `[REGISTER]`, `[VERIFY]` | Runtime evidence for replacements and verification |
 
-Use the printed `Action:` line to choose the next step. `fix the source and save
+Use `recovery` to choose the next step: `editAndRetry` means fix the source
+and save again, `rebuild` a new Debug build and relaunch, `configure` the
+project setup, `restart` a fresh app process, and `retry` waiting for source
+writes to finish. The text log's `Action:` line says the same. `fix the source and save
 again.` covers recoverable errors such as Swift compiler diagnostics.
 `full rebuild required.` calls for a new Debug build and relaunch.
 `fix the project configuration.` calls for checking target membership and setup.
@@ -103,6 +97,10 @@ something outside a replaceable declaration changed, such as a type's declaratio
 Action: full rebuild required.
 ```
 
+With an opted-in rebuild command, the rejection carries `rebuilding: true` and
+`wait` keeps waiting for the rebuild's own result: `rebuilt` or
+`rebuild_failed`, whose `message` gives the reason. Extend `--timeout` past
+the rebuild's usual length, or wait again on `timed_out`.
 When an opted-in automatic recovery starts, the log prints
 `automatic rebuild requested; running in …`. Wait for
 `automatic rebuild complete; watching pid … from a fresh baseline`, or read

@@ -562,23 +562,60 @@ checks and optional guard.
 
 ## JSON output
 
-Use `--json` with `status`, `start`, or `watch` to consume their output from a
-script. The flag takes no value.
+Use `--json` with `status`, `start`, `doctor`, or `watch` to consume their
+output from a script. The flag takes no value. `wait` always writes JSON.
 
 ```sh
 swift-ember status --json
 swift-ember start --json
+swift-ember doctor --json
 swift-ember watch --json
+swift-ember wait --after 81234:5
 ```
 
 - `status` writes one JSON object with `type: "status"`. It reports `daemon.running`
   and, when available, `daemon.pid`, `daemon.simulator` (the selected UDID), and
-  `daemon.warning`. The `session`, `context`, and `rebuild` objects describe the
-  session paths, build context, and rebuild settings.
+  `daemon.warning`, and for a running watcher `daemon.cursor` (see `wait`).
+  The `session`, `context`, and `rebuild` objects describe the session paths,
+  build context, and rebuild settings.
 - `start` writes one JSON object with `type: "started"` or
-  `type: "already_running"`, the watcher PID in `pid`, and its log path in
-  `log`. The optional `simulator` and `warning` fields describe the selected
-  Simulator. The background watcher writes its usual text log.
+  `type: "already_running"`, the watcher PID in `pid`, its log path in `log`,
+  its event file in `events`, and the `cursor` of its latest event. The
+  optional `simulator` and `warning` fields describe the selected Simulator.
+  The background watcher writes its usual text log, and every `watch` event
+  below to the `events` file as NDJSON.
+- `doctor` writes one JSON object with `type: "doctor"` and `ready`. Each entry
+  in `checks` has a `name`, a `status` of `ok`, `fail`, `warn`, or `info`, a
+  `detail`, and `notes`. `modules` lists each module in the built binary that
+  exports replacement keys, with its `keys` count, and is absent when there is
+  no binary. `hints` holds setup advice. The exit code is 0 only when ready.
+  When the project or build context cannot be resolved, the document has one
+  failing `Build context` check with the reason. `doctor --release` has no
+  JSON form.
+- `wait` blocks until the background watcher reports the outcome of a save and
+  writes one JSON object with `type: "wait"`. Pass `--after` the `cursor` from
+  `start`, `status`, or the previous `wait`. Without it, `wait` starts from the
+  latest event, which misses a result written before it ran. `--timeout`
+  defaults to 60 seconds. `outcome` is the result, `event` the event that
+  decided it, `events` the events before it, and `cursor` the position to pass
+  to the next `wait`. A cursor is the watcher PID and an event `seq`. `wait`
+  follows a restart, such as the `xcode start` Build post-action replacing the
+  watcher, and reads the new watcher from its start; it reports `not_running`
+  only when no watcher is left and none is starting. A failed source scan,
+  which the watcher retries, is listed in `events` rather than ending the
+  wait. A watcher started by a swift-ember without the event file has no
+  `cursor`, and `wait` names it in `reason`.
+
+  | Exit | `outcome` |
+  | --- | --- |
+  | 0 | `reloaded`, or `rebuilt` by an automatic rebuild |
+  | 2 | `rebuild_required` or `rebuild_failed` |
+  | 3 | `error` or `session_uncertain` |
+  | 4 | `timed_out` |
+  | 5 | `not_running` |
+
+  A `rebuild_required` event with `rebuilding: true` is followed by the
+  automatic rebuild, so `wait` reports the rebuild's result instead.
 - `watch` writes newline-delimited JSON (NDJSON) to stdout and flushes each
   line. Each event has an increasing `seq` starting at 1 and an ISO 8601
   timestamp in `at`. Rebuild commands send both of their output streams to
@@ -598,7 +635,7 @@ process ID.
 | `connection_refused` | `message` and, when available, `processId` |
 | `disconnected`, `stopped` | Common fields only |
 | `reloaded` | `generation`, `declarations`, `carried`, `verified`, `registered`, `refreshed`, `oneShot`, `timings`, and `totalMs` |
-| `error`, `rebuild_required`, `session_uncertain` | `stage`, `subject`, `reason`, `recovery`, and, when available, `suggestion` |
+| `error`, `rebuild_required`, `session_uncertain` | `stage`, `subject`, `reason`, `recovery`, and, when available, `suggestion`; `rebuild_required` adds `rebuilding: true` when an automatic rebuild follows |
 | `warning`, `rebuild_failed` | `message` |
 | `rebuild_started` | `directory` |
 | `rebuild_completed` | `processId` of the replacement app |

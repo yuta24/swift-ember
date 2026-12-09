@@ -109,6 +109,60 @@ func stdoutFailureKeepsCLIExitCodesAndWatchCleanup(failure: OutputFailure) async
     }
 }
 
+/// The whole path an agent takes: a watcher writing its event file the way a
+/// background `start` launches it, and `wait` finding that file through the
+/// session record and reporting the save's outcome as one JSON document.
+@Test func waitReportsTheOutcomeOfASaveFromTheBackgroundEventLog() async throws {
+    let fixture = try CLIFixture()
+    let session = Lifecycle.session(for: fixture.options)
+    for directory in [session.eventsURL, session.recordURL].map({ $0.deletingLastPathComponent() }) {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    }
+    FileManager.default.createFile(atPath: session.eventsURL.path, contents: nil)
+    let watch = try fixture.launch(
+        "watch", extra: ["--rebuild-command", "exit 23"],
+        environment: ["SWIFT_EMBER_SESSION_RECORD": session.recordURL.path,
+                      "SWIFT_EMBER_EVENT_LOG": session.eventsURL.path])
+    defer { watch.cancel() }
+    _ = try await fixture.waitForWatch(watch, record: session.recordURL)
+    try await watch.waitUntil {
+        try String(contentsOf: session.eventsURL, encoding: .utf8).contains("\"started\"")
+    }
+
+    let status = try fixture.launch("status", extra: ["--json"])
+    defer { status.cancel() }
+    #expect(try await status.exitCode() == 0)
+    let daemon = try #require(
+        (JSONSerialization.jsonObject(with: Data(status.stdout().utf8)) as? [String: Any])?["daemon"]
+            as? [String: Any])
+    let cursor = try #require(daemon["cursor"] as? String)
+    #expect(cursor.hasPrefix("\(watch.process.processIdentifier):"))
+
+    let wait = try fixture.launch("wait", extra: ["--after", cursor, "--timeout", "60"])
+    defer { wait.cancel() }
+    try FileManager.default.removeItem(at: fixture.source)
+    #expect(try await wait.exitCode() == 2)
+    let result = try #require(
+        JSONSerialization.jsonObject(with: Data(wait.stdout().utf8)) as? [String: Any])
+    #expect(result["type"] as? String == "wait")
+    #expect(result["outcome"] as? String == "rebuild_failed")
+    #expect((result["event"] as? [String: Any])?["type"] as? String == "rebuild_failed")
+    let earlier = try #require(result["events"] as? [[String: Any]])
+    #expect(earlier.compactMap { $0["type"] as? String } == ["rebuild_required", "rebuild_started"])
+    #expect(earlier.first?["rebuilding"] as? Bool == true)
+    #expect(try wait.stderr().isEmpty)
+    // Human output is unchanged by the event file.
+    #expect(try watch.stdout().contains("automatic rebuild requested"))
+
+    watch.process.terminate()
+    #expect(try await watch.exitCode() == 0)
+    let events = try String(contentsOf: session.eventsURL, encoding: .utf8).split(separator: "\n")
+    #expect(events.last?.contains("\"stopped\"") == true)
+    let after = try fixture.launch("wait", extra: ["--after", try #require(result["cursor"] as? String)])
+    defer { after.cancel() }
+    #expect(try await after.exitCode() == 5)
+}
+
 enum OutputFailure: String {
     case closed, brokenPipe, wouldBlock
 }
@@ -176,7 +230,8 @@ private final class CLIFixture {
 
     deinit { try? FileManager.default.removeItem(at: root) }
 
-    func launch(_ command: String, extra: [String] = [], failingOutput: OutputFailure? = nil) throws -> CLIInvocation {
+    func launch(_ command: String, extra: [String] = [], failingOutput: OutputFailure? = nil,
+                environment overrides: [String: String] = [:]) throws -> CLIInvocation {
         let cli = Bundle(for: CLITestBundleMarker.self).bundleURL.deletingLastPathComponent()
             .appendingPathComponent("swift-ember")
         try #require(FileManager.default.isExecutableFile(atPath: cli.path), "\(cli.path)")
@@ -197,11 +252,14 @@ private final class CLIFixture {
             try FileManager.default.copyItem(at: context, to: savedContext)
         }
         environment["SWIFT_EMBER_PATCH_DIRECTORY"] = nil
+        environment["SWIFT_EMBER_EVENT_LOG"] = nil
+        environment.merge(overrides) { $1 }
         process.environment = environment
         return try CLIInvocation(process: process, directory: root, failingOutput: failingOutput)
     }
 
-    func waitForWatch(_ watch: CLIInvocation) async throws -> Session {
+    func waitForWatch(_ watch: CLIInvocation, record: URL? = nil) async throws -> Session {
+        let record = record ?? self.record
         try await watch.waitUntil { FileManager.default.fileExists(atPath: record.path) }
         let session = container.appendingPathComponent("Documents/splice-session.json")
         return try JSONDecoder().decode(Session.self, from: Data(contentsOf: session))
