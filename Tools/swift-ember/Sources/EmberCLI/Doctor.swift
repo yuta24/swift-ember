@@ -44,10 +44,8 @@ public enum Doctor {
         check("Swift toolchain", version, passed: version.contains(context.swiftCompilerVersion) || !version.isEmpty)
 
         if let device = context.deviceIdentifier {
-            let devices = shell("/usr/bin/xcrun", ["devicectl", "list", "devices"])
-            let line = devices.split(separator: "\n").first { $0.contains(device) }.map(String.init)
-            check("Physical device", line ?? "connect and unlock \(device)",
-                  passed: line?.contains("connected") == true && line?.contains("physical") == true)
+            let (detail, passed) = physicalDeviceCheck(device, devices: CoreDevice.list())
+            check("Physical device", detail, passed: passed)
             check("Patch signing", context.codeSigningIdentity ?? "pass --signing-identity or configure Development signing",
                   passed: context.codeSigningIdentity?.isEmpty == false)
         } else if let simulator = context.simulatorIdentifier {
@@ -180,6 +178,25 @@ public enum Doctor {
 
         report.finish(ready: ok, output: output)
         return ok
+    }
+
+    /// Whether `requested`, a CoreDevice identifier or a UDID, names a
+    /// connected physical device, and what to say about it either way.
+    static func physicalDeviceCheck(_ requested: String, devices: [CoreDevice]?) -> (String, Bool) {
+        guard let devices else {
+            return ("devicectl could not list devices; connect and unlock \(requested)", false)
+        }
+        guard let device = devices.first(where: { $0.matches(requested) }) else {
+            return ("\(requested) is not a device devicectl knows; pair, connect and unlock it, "
+                    + "and pass its CoreDevice identifier or UDID", false)
+        }
+        guard device.physical else {
+            return ("\(device.summary) is not a physical device; use --simulator for a Simulator", false)
+        }
+        guard device.connected else {
+            return ("\(device.summary) is not connected; connect and unlock it", false)
+        }
+        return ("\(device.summary) connected", true)
     }
 
     /// Modules reachable from the exact roots the user asked Ember to watch.

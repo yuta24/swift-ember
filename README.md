@@ -370,7 +370,8 @@ swift-ember watch --project App.xcodeproj --scheme App \
 ```
 
 For a physical device, build and run the Debug app on that device once, then
-select its CoreDevice identifier.
+select it by its CoreDevice identifier or its UDID. `xcrun devicectl list
+devices` shows one of them in its Identifier column, and either works.
 
 ```sh
 xcrun devicectl list devices

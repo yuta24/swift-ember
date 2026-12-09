@@ -43,8 +43,8 @@ Match the installed `.app` and its `CFBundleIdentifier` to the build. Pass
 If you need to boot a Simulator, choose an existing destination with
 `xcrun simctl list devices available` and wait with
 `xcrun simctl bootstatus 'SIMULATOR_UDID' -b`. For an authorized device, find the
-CoreDevice identifier with `xcrun devicectl list devices`, then use
-`--device <CoreDevice-ID>`. The Debug app and patch need the same Development
+CoreDevice identifier or UDID with `xcrun devicectl list devices`, then use
+`--device <CoreDevice-ID>`; the UDID works there too. The Debug app and patch need the same Development
 signing team. Keep the device unlocked and the app foreground-runnable.
 
 ## Startup and stop
