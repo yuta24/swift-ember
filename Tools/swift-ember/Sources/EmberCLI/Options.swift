@@ -10,7 +10,7 @@ import EmberDaemon
 public struct Options {
     public enum Command: String {
         case initialize = "init"
-        case doctor, watch, start, stop, status, xcode
+        case doctor, watch, start, stop, status, wait, xcode
     }
 
     public enum XcodeAction: String {
@@ -45,6 +45,8 @@ public struct Options {
     public var signingIdentity: String?
     public var startupTimeout: TimeInterval = 60
     public var json = false
+    public var waitCursor: EventCursor?
+    public var waitTimeout: TimeInterval = 60
     public var rebuildCommand: String?
     public var rebuildDirectory: String?
     public var rebuildTimeout: TimeInterval = 300
@@ -58,12 +60,20 @@ public struct Options {
       start     run watch in the background
       stop      stop the background watcher
       status    show what the daemon would use, without starting it
+      wait      wait for the background watcher's next save result
       xcode     own the watcher from Xcode Scheme actions
       skill     install, inspect, or uninstall the coding agent skill
 
     Machine-readable output:
 
-      --json                         emit JSON from status or start, or NDJSON from watch
+      --json                         emit JSON from status, start or doctor, or NDJSON from watch
+
+    Waiting for a save (always JSON):
+
+      wait --after <cursor>          the cursor from start --json, status --json or the last wait
+      --timeout <seconds>            give up after this long (default 60)
+      exit status                    0 reloaded or rebuilt, 2 rebuild required or failed,
+                                     3 rejected, 4 timed out, 5 watcher not running
 
     Installing the integration:
 
@@ -168,6 +178,7 @@ public struct Options {
         var rebuildCommand = false
         var rebuildDirectory = false
         var rebuildTimeout = false
+        var wait = false
     }
 
     public static func parse(
@@ -196,6 +207,18 @@ public struct Options {
                 explicitConfigurationFile = true
             case "--no-config": options.ignoresProjectConfiguration = true
             case "--json": options.json = true
+            case "--after":
+                let value = try value(after: argument)
+                guard let cursor = EventCursor(value) else { throw ParseError.invalidValue(argument, value) }
+                options.waitCursor = cursor
+                explicit.wait = true
+            case "--timeout":
+                let value = try value(after: argument)
+                guard let seconds = TimeInterval(value), seconds.isFinite, seconds > 0 else {
+                    throw ParseError.invalidValue(argument, value)
+                }
+                options.waitTimeout = seconds
+                explicit.wait = true
             case "--context":
                 options.contextPath = try value(after: argument)
                 explicit.context = true
@@ -296,8 +319,14 @@ public struct Options {
             index += 1
         }
 
-        if options.json && command != .status && command != .start && command != .watch {
-            throw ParseError.configuration("--json requires status, start or watch")
+        if options.json, command.map({ ![.status, .start, .watch, .doctor, .wait].contains($0) }) ?? true {
+            throw ParseError.configuration("--json requires status, start, watch, doctor or wait")
+        }
+        if explicit.wait && command != .wait {
+            throw ParseError.configuration("--after and --timeout require wait")
+        }
+        if options.json && options.checksRelease {
+            throw ParseError.configuration("--json is not available with doctor --release")
         }
         guard let command else { throw ParseError.usage }
         options.command = command

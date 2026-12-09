@@ -8,6 +8,7 @@ import EmberCore
 public enum Lifecycle {
     private static let recordEnvironment = "SWIFT_EMBER_SESSION_RECORD"
     private static let patchDirectoryEnvironment = "SWIFT_EMBER_PATCH_DIRECTORY"
+    private static let eventLogEnvironment = "SWIFT_EMBER_EVENT_LOG"
 
     public struct StartupProgress: Sendable {
         fileprivate static let prefix = "[STARTUP] "
@@ -38,6 +39,10 @@ public enum Lifecycle {
         public let contextURL: URL
         public let logURL: URL
         public let patchURL: URL
+        /// NDJSON events, the same lines as `watch --json`; read by `wait`.
+        public var eventsURL: URL {
+            logURL.deletingPathExtension().appendingPathExtension("events.ndjson")
+        }
         public let lockURL: URL
     }
 
@@ -172,6 +177,10 @@ public enum Lifecycle {
             at: session.logURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         try context.write(to: session.contextURL)
         FileManager.default.createFile(atPath: session.logURL.path, contents: nil)
+        // Replaced, not truncated: `wait` tells this watcher's file from the
+        // last one's by its inode.
+        try? FileManager.default.removeItem(at: session.eventsURL)
+        FileManager.default.createFile(atPath: session.eventsURL.path, contents: nil)
         let log = try FileHandle(forWritingTo: session.logURL)
         defer { try? log.close() }
         try log.write(contentsOf: Data((StartupProgress.prefix + "spawning background watcher\n").utf8))
@@ -179,6 +188,7 @@ public enum Lifecycle {
         var environment = backgroundEnvironment(from: ProcessInfo.processInfo.environment)
         environment[recordEnvironment] = session.recordURL.path
         environment[patchDirectoryEnvironment] = session.patchURL.path
+        environment[eventLogEnvironment] = session.eventsURL.path
         let pid = try spawnDetached(
             executable: executable,
             arguments: watchArguments(options: options, session: session),
@@ -226,7 +236,9 @@ public enum Lifecycle {
         let simulator = simulatorIdentifier(record, session: session) ?? options.simulator
         let warning = options.simulator == nil ? record.simulator?.warning : nil
         if options.json {
+            let cursor = EventLogReader.cursor(pid: record.pid, events: session.eventsURL)
             CLIJSON.write(StartDocument(type: kind, pid: record.pid, log: session.logURL.path,
+                                        events: session.eventsURL.path, cursor: cursor?.description,
                                         simulator: simulator, warning: warning))
             return
         }
@@ -356,6 +368,11 @@ public enum Lifecycle {
         // same Patch_001 files over one another.
         let owner = "watch-\(getpid())-\(UUID().uuidString.lowercased())"
         return session(for: options).patchURL.appendingPathComponent(owner, isDirectory: true)
+    }
+
+    /// Where a background watcher writes its events; nil in the foreground.
+    public static func eventLog(environment: [String: String] = ProcessInfo.processInfo.environment) -> URL? {
+        environment[eventLogEnvironment].map { URL(fileURLWithPath: $0) }
     }
 
     public static func manifestCacheDirectory(for options: Options) -> URL {
@@ -493,6 +510,18 @@ public enum Lifecycle {
     /// Acquires more than one session lock in path order, so simultaneous
     /// launches for two simulators cannot deadlock while inspecting the same
     /// implicit session.
+    /// Whether a `start`, `stop` or restart holds this target's session lock.
+    static func isChanging(options: Options) -> Bool {
+        [session(for: options), implicitSimulatorSession(for: options)].compactMap { $0 }.contains { session in
+            let descriptor = open(session.lockURL.path, O_RDONLY | O_CLOEXEC)
+            guard descriptor >= 0 else { return false }
+            defer { close(descriptor) }
+            guard flock(descriptor, LOCK_SH | LOCK_NB) == 0 else { return errno == EWOULDBLOCK }
+            _ = flock(descriptor, LOCK_UN)
+            return false
+        }
+    }
+
     static func withSessionLocks<T>(_ sessions: [Session], operation: () throws -> T) throws -> T {
         var seen: Set<String> = []
         let ordered = sessions.sorted { $0.lockURL.path < $1.lockURL.path }

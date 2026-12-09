@@ -6,14 +6,34 @@ import EmberDaemon
 /// tells the developer where to go rather than only that something is wrong.
 public enum Doctor {
     public static func run(
-        context: BuildContext, project: XcodeProject.Resolved? = nil, manifestCacheDirectory: URL
+        context: BuildContext, project: XcodeProject.Resolved? = nil, manifestCacheDirectory: URL,
+        json: Bool = false
     ) -> Bool {
+        run(context: context, project: project, manifestCacheDirectory: manifestCacheDirectory,
+            json: json, output: CLIJSON.writeToStdout)
+    }
+
+    /// `doctor --json` when there is no build context to check: still one
+    /// document, so a caller parsing stdout learns why rather than nothing.
+    public static func reportUnresolved(_ reason: String) {
+        reportUnresolved(reason, output: CLIJSON.writeToStdout)
+    }
+
+    static func reportUnresolved(_ reason: String, output: @Sendable (Data) -> Void) {
+        let report = DoctorReport(json: true)
+        report.check("Build context", .fail, reason)
+        report.finish(ready: false, output: output)
+    }
+
+    static func run(
+        context: BuildContext, project: XcodeProject.Resolved?, manifestCacheDirectory: URL,
+        json: Bool, output: @Sendable (Data) -> Void
+    ) -> Bool {
+        let report = DoctorReport(json: json)
         var ok = true
 
         func check(_ label: String, _ detail: String?, passed: Bool) {
-            let mark = passed ? "OK" : "FAIL"
-            let padded = label.padding(toLength: 22, withPad: " ", startingAt: 0)
-            print("\(padded)\(mark.padding(toLength: 6, withPad: " ", startingAt: 0))\(detail ?? "")")
+            report.check(label, passed ? .ok : .fail, detail ?? "")
             if !passed { ok = false }
         }
 
@@ -55,9 +75,8 @@ public enum Doctor {
               : watched.joined(separator: ", "),
               passed: !watched.isEmpty)
         if !ownership.failures.isEmpty {
-            let label = "Source modules".padding(toLength: 22, withPad: " ", startingAt: 0)
-            print("\(label)WARN  \(ownership.failures.count) unresolved Swift source(s)")
-            for failure in ownership.failures { print("  \(failure)") }
+            report.check("Source modules", .warn, "\(ownership.failures.count) unresolved Swift source(s)")
+            for failure in ownership.failures { report.note(failure) }
         }
 
         // The two settings that decide whether hot reload can work at all.
@@ -76,15 +95,18 @@ public enum Doctor {
         // in it would otherwise just appear to do nothing.
         if built {
             let inventory = ModuleInventory.read(from: binary)
+            report.modules = inventory.patchableModules.map {
+                DoctorDocument.Module(name: $0, keys: inventory.keys[$0] ?? 0)
+            }
             if inventory.patchableModules.isEmpty {
-                print("  no module exports replacement keys")
+                report.text("  no module exports replacement keys")
             } else {
                 for module in inventory.patchableModules {
-                    print("  \(module.padding(toLength: 20, withPad: " ", startingAt: 0))"
-                          + "\(inventory.keys[module] ?? 0) keys")
+                    report.text("  \(module.padding(toLength: 20, withPad: " ", startingAt: 0))"
+                                + "\(inventory.keys[module] ?? 0) keys")
                 }
-                print("  a module missing from this list cannot be patched; see")
-                print("  integrations/xcode/Package.md")
+                report.text("  a module missing from this list cannot be patched; see")
+                report.text("  integrations/xcode/Package.md")
             }
 
             let absent = watched.filter { !inventory.isPatchable($0) }
@@ -109,8 +131,8 @@ public enum Doctor {
                   : "missing from: \(missing.joined(separator: ", ")); add -Xfrontend -enable-private-imports and rebuild",
                   passed: missing.isEmpty)
             if !missing.isEmpty {
-                print("  without it a patch cannot reach a `private` declaration, and")
-                print("  most bodies in most types touch private state.")
+                report.note("without it a patch cannot reach a `private` declaration, and")
+                report.note("most bodies in most types touch private state.")
             }
         }
 
@@ -144,14 +166,11 @@ public enum Doctor {
             // this told projects with a perfectly working runtime that they
             // were not ready. It still matters for an app that compiles the
             // runtime sources itself, or that guards its own call sites.
-            print("\("Conditions".padding(toLength: 22, withPad: " ", startingAt: 0))"
-                  + "\("--".padding(toLength: 6, withPad: " ", startingAt: 0))"
-                  + (project.runtimeEnabled
-                     ? "EMBER_ENABLED is defined for the app target"
-                     : "EMBER_ENABLED is not set; only needed if the app has its own #if"))
+            report.check("Conditions", .info, project.runtimeEnabled
+                         ? "EMBER_ENABLED is defined for the app target"
+                         : "EMBER_ENABLED is not set; only needed if the app has its own #if")
             if watchesAppModule && !project.declaredConfigured {
-                print("""
-
+                report.hint("""
                 For manual Debug setup, see "Set Debug Build Settings" in README.md.
                 To apply the settings together, use swift-ember init or
                 integrations/xcode/Ember.xcconfig.
@@ -159,8 +178,7 @@ public enum Doctor {
             }
         }
 
-        print()
-        print(ok ? "Ready." : "Not ready.")
+        report.finish(ready: ok, output: output)
         return ok
     }
 
@@ -252,4 +270,83 @@ public enum Doctor {
         process.waitUntilExit()
         return String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     }
+}
+
+/// Prints each line as the check runs, as `doctor` always has, or keeps them
+/// for one JSON document at the end.
+final class DoctorReport {
+    let json: Bool
+    private var checks: [DoctorDocument.Check] = []
+    private var hints: [String] = []
+    var modules: [DoctorDocument.Module]?
+
+    init(json: Bool) { self.json = json }
+
+    func check(_ name: String, _ status: DoctorDocument.Status, _ detail: String) {
+        checks.append(DoctorDocument.Check(name: name, status: status, detail: detail, notes: []))
+        guard !json else { return }
+        let mark = switch status {
+        case .ok: "OK"
+        case .fail: "FAIL"
+        case .warn: "WARN"
+        case .info: "--"
+        }
+        print(name.padding(toLength: 22, withPad: " ", startingAt: 0)
+              + mark.padding(toLength: 6, withPad: " ", startingAt: 0) + detail)
+    }
+
+    /// An indented line under the last check, and part of it in JSON.
+    func note(_ line: String) {
+        if json {
+            checks[checks.count - 1].notes.append(line)
+        } else {
+            print("  \(line)")
+        }
+    }
+
+    /// A line for people only: JSON carries the same thing as data.
+    func text(_ line: String) {
+        if !json { print(line) }
+    }
+
+    func hint(_ paragraph: String) {
+        hints.append(paragraph)
+        if !json { print("\n" + paragraph) }
+    }
+
+    func finish(ready: Bool, output: @Sendable (Data) -> Void) {
+        guard json else {
+            print()
+            print(ready ? "Ready." : "Not ready.")
+            return
+        }
+        CLIJSON.write(DoctorDocument(ready: ready, checks: checks, modules: modules, hints: hints), to: output)
+    }
+}
+
+struct DoctorDocument: Encodable {
+    enum Status: String, Encodable {
+        case ok, fail, warn, info
+    }
+
+    struct Check: Encodable {
+        let name: String
+        let status: Status
+        let detail: String
+        var notes: [String]
+    }
+
+    struct Module: Encodable {
+        let name: String
+        let keys: Int
+    }
+
+    let v = CLIJSON.version
+    let type = "doctor"
+    let ready: Bool
+    let checks: [Check]
+    /// Every module in the built binary that exports replacement keys; absent
+    /// when there is no binary to read.
+    let modules: [Module]?
+    let hints: [String]
 }

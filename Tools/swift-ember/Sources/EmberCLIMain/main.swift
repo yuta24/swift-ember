@@ -51,6 +51,11 @@ do {
         print("swift-ember: skipping \(ProcessInfo.processInfo.environment["CONFIGURATION"] ?? "this") configuration")
         exit(0)
     }
+    // Needs only the session, not the build: waiting must not run
+    // xcodebuild between a save and its result.
+    if options.command == .wait {
+        exit(Wait.run(options: options))
+    }
     if options.command == .stop
         || (options.command == .xcode && options.xcodeAction == .stop) {
         try Lifecycle.stop(options: options)
@@ -73,6 +78,10 @@ do {
         startupProgress.reportFailure(String(describing: error))
         exit(1)
     }
+    if options.command == .doctor && options.json {
+        Doctor.reportUnresolved(String(describing: error))
+        exit(1)
+    }
     abort("\(error)")
 }
 
@@ -89,7 +98,8 @@ case .doctor:
         }
     }
     exit(Doctor.run(context: context, project: resolvedProject,
-                    manifestCacheDirectory: Lifecycle.manifestCacheDirectory(for: options)) ? 0 : 1)
+                    manifestCacheDirectory: Lifecycle.manifestCacheDirectory(for: options),
+                    json: options.json) ? 0 : 1)
 
 case .start:
     do {
@@ -123,7 +133,7 @@ case .xcode:
         abort("\(error)")
     }
 
-case .initialize, .stop:
+case .initialize, .stop, .wait:
     // Handled before resolving the project, so stopping does not depend on a
     // successful build or on xcodebuild still being available.
     fatalError("unreachable")
@@ -146,6 +156,7 @@ case .watch:
             },
             rebuildTimeout: options.rebuildTimeout,
             json: options.json,
+            eventLog: Lifecycle.eventLog(),
             startupProgress: startupProgress,
             onReady: { try Lifecycle.markReady(simulator: $0) })
     } catch {

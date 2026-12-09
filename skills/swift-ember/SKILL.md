@@ -19,8 +19,9 @@ See [reference.md](reference.md) for topic details.
 3. Build and launch the same Debug app on the selected destination using the
    project's normal procedure. If a configured build is already running, use
    it. Start from source matching the running build.
-4. Run `swift-ember doctor` with the same target arguments that you will use
-   for `start`. Look for `Ready.` and check any module warnings. If the
+4. Run `swift-ember doctor --json` with the same target arguments that you
+   will use for `start`. Check `ready` and any check whose `status` is
+   `fail` or `warn`; its `detail` and `notes` say what to change. If the
    README's **Set Debug Build Settings** are missing, ask the user to set
    them and rebuild. A passed doctor checks the build and destination.
    Confirm the running runtime separately from the watcher log.
@@ -33,11 +34,11 @@ in each command.
 
 ```sh
 xcrun simctl list devices booted
-swift-ember doctor --project App.xcodeproj --scheme App --configuration Debug \
+swift-ember doctor --json --project App.xcodeproj --scheme App --configuration Debug \
   --sources Sources --simulator 'SIMULATOR_UDID' --derived-data-path .build-xcode
 swift-ember status --project App.xcodeproj --scheme App --configuration Debug \
   --sources Sources --simulator 'SIMULATOR_UDID' --derived-data-path .build-xcode
-swift-ember start --project App.xcodeproj --scheme App --configuration Debug \
+swift-ember start --json --project App.xcodeproj --scheme App --configuration Debug \
   --sources Sources --simulator 'SIMULATOR_UDID' --derived-data-path .build-xcode
 ```
 
@@ -51,7 +52,7 @@ swift-ember start --project App.xcodeproj --scheme App --configuration Debug \
   Pass `--config <path>` to use both.
 - Use `start` for a background session. `watch` runs in the foreground.
   If `status` shows a running daemon, check who owns it before taking over.
-  Save the PID and log path printed by `start`. Wait for the successful
+  Save the `pid`, `log`, and `cursor` printed by `start`. Wait for the successful
   `connected  pid <app-pid>, <app-identifier>` line before editing. Read
   [sessions](references/sessions.md) for startup and target selection.
 - With several worktrees or agents, use one Simulator or device per
@@ -63,19 +64,20 @@ swift-ember start --project App.xcodeproj --scheme App --configuration Debug \
 
 ## Save, read the result, check the app
 
-1. Before editing, save the exact log path printed by `start` and the first
-   unread line to a file. Save one coherent change.
-2. Run the [bounded log wait](references/logs.md#wait-for-a-save) in one Bash
-   call. It checks only new lines and stops after 30 seconds. A small body
-   edit often finishes in a few seconds.
-3. `hot reloaded ... (gN)` with the expected declaration means the runtime
-   acknowledged the image. Read any `not verified` or `already ran` lines
-   before deciding how to check behavior.
-4. A diagnostic starts with a stage such as `[CLASSIFY] Cart.swift`, followed
-   by its reason and an `Action:` line. `Action: full rebuild required.`
-   means rebuild and relaunch the Debug app, then start a fresh watcher.
-   If the project opted in to `rebuildCommand`, follow its reported
-   recovery instead. See [reloadability](references/reloadability.md).
+1. Save one coherent change.
+2. Run `swift-ember wait --after '<cursor>'` with the same target arguments,
+   in one Bash call. It prints one JSON object when the save's outcome
+   arrives, or `timed_out` after 60 seconds. A small body edit often finishes
+   in a few seconds. Keep its `cursor` for the next save. See
+   [waiting for a save](references/logs.md#wait-for-a-save).
+3. Exit 0 with `outcome: "reloaded"` means the runtime acknowledged the
+   image. Check that `event.declarations` names the edited declaration, and
+   read `verified` and `oneShot` before deciding how to check behavior.
+4. Exit 2 or 3 is a rejection. `event.stage`, `event.subject`, and
+   `event.reason` say what was refused, and `event.recovery` what to do.
+   `rebuild` means rebuild and relaunch the Debug app, then start a fresh
+   watcher. If the project opted in to `rebuildCommand`, `wait` reports the
+   rebuild's result instead. See [reloadability](references/reloadability.md).
 5. Check the affected behavior after the acknowledgement. If available, use
    the device-relay skill with `relay screenshot --scale 1` and
    `relay source --format compact` on the same destination. Otherwise, for

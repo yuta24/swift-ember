@@ -198,6 +198,9 @@ func statusJSONShowsSessionStateWithoutExposingSigningDetails(isRunning: Bool) t
             at: session.recordURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         try Lifecycle.markReady(simulator: SimulatorSelection(identifier: "SIM", multipleBooted: true),
                                 environment: ["SWIFT_EMBER_SESSION_RECORD": session.recordURL.path])
+        try FileManager.default.createDirectory(
+            at: session.eventsURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(#"{"v":1,"seq":4,"type":"connected"}"#.utf8 + [0x0a]).write(to: session.eventsURL)
     }
     let context = BuildContext(
         moduleName: "App", swiftCompilerPath: "/tool/swiftc", swiftCompilerVersion: "Swift 6.0",
@@ -213,10 +216,12 @@ func statusJSONShowsSessionStateWithoutExposingSigningDetails(isRunning: Bool) t
     #expect(daemon["running"] as? Bool == isRunning)
     #expect(daemon["pid"] as? Int32 == (isRunning ? getpid() : nil))
     #expect(daemon["simulator"] as? String == (isRunning ? "SIM" : nil))
+    #expect(daemon["cursor"] as? String == (isRunning ? "\(getpid()):4" : nil))
     #expect((daemon["warning"] as? String)?.contains("multiple Simulators") == (isRunning ? true : nil))
     let paths = try #require(doc["session"] as? [String: String])
     #expect(paths == [
         "record": session.recordURL.path, "context": session.contextURL.path, "log": session.logURL.path,
+        "events": session.eventsURL.path,
         "patches": session.patchURL.path, "lock": session.lockURL.path,
     ])
     let reportedContext = try #require(doc["context"] as? [String: Any])
@@ -233,7 +238,8 @@ func statusJSONShowsSessionStateWithoutExposingSigningDetails(isRunning: Bool) t
 @Test func startDocumentReportsOneResult() throws {
     for (kind, type): (StartDocument.Kind, String) in [(.started, "started"), (.alreadyRunning, "already_running")] {
         let lines = JSONLines()
-        CLIJSON.write(StartDocument(type: kind, pid: 42, log: "/watch.log", simulator: "SIM", warning: "warning"),
+        CLIJSON.write(StartDocument(type: kind, pid: 42, log: "/watch.log", events: "/watch.events.ndjson",
+                                    cursor: "42:3", simulator: "SIM", warning: "warning"),
                       to: lines.append)
         let emitted = lines.read()
         #expect(emitted.count == 1)
@@ -242,6 +248,8 @@ func statusJSONShowsSessionStateWithoutExposingSigningDetails(isRunning: Bool) t
         #expect(doc["type"] as? String == type)
         #expect(doc["pid"] as? Int == 42)
         #expect(doc["log"] as? String == "/watch.log")
+        #expect(doc["events"] as? String == "/watch.events.ndjson")
+        #expect(doc["cursor"] as? String == "42:3")
         #expect(doc["simulator"] as? String == "SIM")
         #expect(doc["warning"] as? String == "warning")
     }
@@ -264,4 +272,40 @@ func statusJSONShowsSessionStateWithoutExposingSigningDetails(isRunning: Bool) t
     #expect(try String(contentsOf: childLog, encoding: .utf8) == "child stdout\nchild stderr\n")
     let objects = try lines.read().map(object)
     #expect(objects.compactMap { $0["type"] as? String } == ["rebuild_started", "rebuild_completed"])
+}
+
+@Test func doctorJSONIsOneDocumentWithEveryCheck() throws {
+    let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent("ember-doctor-json-\(UUID())", isDirectory: true)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let context = BuildContext(
+        moduleName: "App", swiftCompilerPath: "/usr/bin/true", swiftCompilerVersion: "Swift 6.0",
+        targetTriple: "arm64-apple-ios16.0-simulator", sdkPath: "/SDK", sdkName: "iphonesimulator",
+        appBinaryPath: root.appendingPathComponent("Missing.app/Missing").path, moduleSearchPaths: [],
+        extraCompilerFlags: [], sourceRoots: [root.path], bundleIdentifier: "dev.example.App",
+        simulatorIdentifier: "NO-SUCH-SIMULATOR")
+    let lines = JSONLines()
+    let ready = Doctor.run(context: context, project: nil, manifestCacheDirectory: root,
+                           json: true, output: lines.append)
+    #expect(!ready)
+    let emitted = lines.read()
+    #expect(emitted.count == 1)
+    let doc = try object(#require(emitted.first))
+    #expect(doc["v"] as? Int == 1)
+    #expect(doc["type"] as? String == "doctor")
+    #expect(doc["ready"] as? Bool == false)
+    let checks = try #require(doc["checks"] as? [[String: Any]])
+    let byName = Dictionary(uniqueKeysWithValues: checks.compactMap { check in
+        (check["name"] as? String).map { ($0, check) }
+    })
+    #expect(byName["Simulator"]?["status"] as? String == "fail")
+    #expect(byName["Simulator"]?["detail"] as? String == "boot the selected simulator NO-SUCH-SIMULATOR")
+    #expect(byName["App binary"]?["status"] as? String == "fail")
+    #expect(byName["Sources"]?["status"] as? String == "ok")
+    #expect(checks.allSatisfy { ["ok", "fail", "warn", "info"].contains($0["status"] as? String ?? "") })
+    #expect(checks.allSatisfy { $0["notes"] is [String] })
+    // Nothing to read modules from without a binary.
+    #expect(doc["modules"] == nil)
+    #expect(doc["hints"] as? [String] == [])
 }
