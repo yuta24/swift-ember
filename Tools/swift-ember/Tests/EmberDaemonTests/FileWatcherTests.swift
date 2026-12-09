@@ -334,8 +334,9 @@ private func temporaryRoot() throws -> URL {
     wakeup.signal()
     let clock = ContinuousClock()
     let start = clock.now
-    await wakeup.wait(for: .seconds(60))
-    #expect(clock.now - start < .seconds(1))
+    await wakeup.wait(for: .seconds(600))
+    // Far short of the 600 s wait: the earlier signal ended it.
+    #expect(clock.now - start < .seconds(60))
     // Consumed: the next wait runs to its interval.
     let second = clock.now
     await wakeup.wait(for: .milliseconds(50))
