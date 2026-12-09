@@ -153,9 +153,7 @@ import EmberCore
         token: server.token, buildIdentity: context.identity, moduleName: "App",
         processId: 20, loadedGenerations: [], expectedBuildUUIDs: ["old-uuid"],
         buildMatchesProcess: true))
-    for _ in 0..<100 where server.currentSession == nil {
-        try await Task.sleep(for: .milliseconds(20))
-    }
+    try await eventually { server.currentSession != nil }
     #expect(await coordinator.currentBuildProcessID() == nil)
 
     let current = FakeRuntime(port: server.port)
@@ -165,9 +163,7 @@ import EmberCore
         token: server.token, buildIdentity: context.identity, moduleName: "App",
         processId: 21, loadedGenerations: [], expectedBuildUUIDs: ["new-uuid"],
         buildMatchesProcess: true))
-    for _ in 0..<100 where server.currentSession?.hello.processId != 21 {
-        try await Task.sleep(for: .milliseconds(20))
-    }
+    try await eventually { server.currentSession?.hello.processId == 21 }
     #expect(await coordinator.currentBuildProcessID() == 21)
 }
 
@@ -188,9 +184,7 @@ import EmberCore
         token: server.token, buildIdentity: "current-build", moduleName: "App",
         processId: 21, loadedGenerations: [], expectedBuildUUIDs: ["current-uuid"],
         buildMatchesProcess: true))
-    for _ in 0..<100 where server.currentSession?.hello.processId != 21 {
-        try await Task.sleep(for: .milliseconds(20))
-    }
+    try await eventually { server.currentSession?.hello.processId == 21 }
     #expect(server.currentSession?.hello.processId == 21)
 
     let stale = FakeRuntime(port: server.port)

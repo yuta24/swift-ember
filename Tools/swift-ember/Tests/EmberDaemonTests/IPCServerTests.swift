@@ -43,9 +43,7 @@ private func connectedRuntime(to server: IPCServer,
     // Cancellation is asynchronous in Network.framework. The logical session
     // must nevertheless disappear before a rebuild poll can inspect it.
     #expect(server.currentSession == nil)
-    for _ in 0..<100 where server.currentSession != nil {
-        try await Task.sleep(for: .milliseconds(20))
-    }
+    try await eventually { server.currentSession == nil }
     #expect(server.currentSession == nil)
 }
 
@@ -574,15 +572,11 @@ private final class Reported: @unchecked Sendable {
     try rebuilt.send(type: "hello", payload: Hello(
         token: server.token, buildIdentity: "id", moduleName: "M",
         processId: 2, loadedGenerations: [], buildMatchesProcess: true))
-    for _ in 0..<200 where server.currentSession == nil {
-        try await Task.sleep(for: .milliseconds(20))
-    }
+    try await eventually { server.currentSession != nil }
     #expect(server.currentSession != nil, "the rebuilt runtime should hold the session")
 
     rebuilt.disconnect()
-    for _ in 0..<200 where server.currentSession != nil {
-        try await Task.sleep(for: .milliseconds(20))
-    }
+    try await eventually { server.currentSession == nil }
     do {
         _ = try await server.request(type: "loadPatch", payload: request,
                                      expecting: LoadPatchResult.self, timeout: .seconds(2))
@@ -614,9 +608,7 @@ private final class Reported: @unchecked Sendable {
     try app.send(type: "hello", payload: Hello(
         token: server.token, buildIdentity: "id", moduleName: "M",
         processId: 1, loadedGenerations: [], buildMatchesProcess: true))
-    for _ in 0..<200 where server.currentSession == nil {
-        try await Task.sleep(for: .milliseconds(20))
-    }
+    try await eventually { server.currentSession != nil }
     #expect(server.currentSession != nil)
 
     // Something else on the loopback port, with no token, at an old version.
@@ -638,9 +630,7 @@ private final class Reported: @unchecked Sendable {
     // The app quits normally. The answer is that nothing is connected, not
     // that the app needs rebuilding.
     app.disconnect()
-    for _ in 0..<200 where server.currentSession != nil {
-        try await Task.sleep(for: .milliseconds(20))
-    }
+    try await eventually { server.currentSession == nil }
     let request = LoadPatchRequest(generation: 1, path: "/tmp/x", buildIdentity: "id",
                                    buildUUIDs: [], declarations: [])
     do {

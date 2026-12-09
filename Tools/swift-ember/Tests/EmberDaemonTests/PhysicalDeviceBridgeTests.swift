@@ -201,9 +201,7 @@ private func deviceContext(signingIdentity: String? = "SIGNING") -> BuildContext
     #expect(Date().timeIntervalSince(started) < 0.1,
             "runtime log delivery blocked the patch coordinator")
 
-    for _ in 0..<100 where recorder.runtimeLog == nil {
-        try await Task.sleep(for: .milliseconds(20))
-    }
+    try await eventually { recorder.runtimeLog != nil }
     #expect(recorder.runtimeLog == log)
     #expect(recorder.runtimeLogToken == "current")
     #expect(!recorder.calls.contains { call in
@@ -225,17 +223,13 @@ private func deviceContext(signingIdentity: String? = "SIGNING") -> BuildContext
     let latest = RuntimeLogMessage(level: .success, message: "latest result")
     recorder.delayRuntimeLogs(by: 0.2)
     bridge.sendRuntimeLog(first)
-    for _ in 0..<100 where recorder.startedRuntimeLogTransfers == 0 {
-        try await Task.sleep(for: .milliseconds(10))
-    }
+    try await eventually(every: .milliseconds(10)) { recorder.startedRuntimeLogTransfers > 0 }
     #expect(recorder.startedRuntimeLogTransfers == 1)
 
     bridge.sendRuntimeLog(superseded)
     bridge.sendRuntimeLog(latest)
 
-    for _ in 0..<100 where recorder.runtimeLogs.last != latest {
-        try await Task.sleep(for: .milliseconds(20))
-    }
+    try await eventually { recorder.runtimeLogs.last == latest }
     #expect(recorder.runtimeLogs == [first, latest])
 }
 

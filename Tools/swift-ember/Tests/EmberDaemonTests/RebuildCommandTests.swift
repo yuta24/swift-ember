@@ -64,9 +64,7 @@ import EmberCore
             "trap 'printf term > terminated.txt' TERM; sleep 120 & echo $! > child-pid.txt; wait",
             in: root)
     }
-    for _ in 0..<40 where !FileManager.default.fileExists(atPath: childFile.path) {
-        try await Task.sleep(for: .milliseconds(25))
-    }
+    try await eventually(every: .milliseconds(25)) { FileManager.default.fileExists(atPath: childFile.path) }
     let childPID = try #require(Int32(
         String(contentsOf: childFile, encoding: .utf8)
             .trimmingCharacters(in: .whitespacesAndNewlines)))
