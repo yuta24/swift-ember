@@ -488,9 +488,9 @@ private struct StartupFixture {
         let binary = root.appendingPathComponent("Startup.app/Contents/MacOS/Startup")
         try FileManager.default.createDirectory(
             at: binary.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let compiler = try tool(["--find", "swiftc"]).trimmingCharacters(in: .whitespacesAndNewlines)
-        let sdk = try tool(["--sdk", "macosx", "--show-sdk-path"]).trimmingCharacters(in: .whitespacesAndNewlines)
-        let targetData = Data(try tool(["swiftc", "-print-target-info"]).utf8)
+        let compiler = try await tool(["--find", "swiftc"]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let sdk = try await tool(["--sdk", "macosx", "--show-sdk-path"]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetData = Data(try await tool(["swiftc", "-print-target-info"]).utf8)
         let info = try #require(JSONSerialization.jsonObject(with: targetData) as? [String: Any])
         let target = try #require(info["target"] as? [String: Any])
         let triple = try #require(target["triple"] as? String)
@@ -501,7 +501,7 @@ private struct StartupFixture {
             bundleIdentifier: "dev.swift-ember.startup-baseline")
         let manifest = BuildSourceManifest(context: context)
         try await manifest.prepare()
-        _ = try tool([
+        _ = try await tool([
             "swiftc", "-Onone", "-enable-testing", "-Xfrontend", "-enable-implicit-dynamic",
             "-Xfrontend", "-enable-private-imports", "-parse-as-library", "-module-name", "StartupApp",
             "-emit-module", "-emit-module-path", root.appendingPathComponent("StartupApp.swiftmodule").path,
@@ -579,7 +579,13 @@ private struct StartupFixture {
         try? FileManager.default.removeItem(at: root)
     }
 
-    private static func tool(_ arguments: [String]) throws -> String {
+    /// Off the cooperative pool: the compile takes seconds, and the tests that
+    /// measure time run beside this suite.
+    private static func tool(_ arguments: [String]) async throws -> String {
+        try await awaitBlocking { try toolNow(arguments) }
+    }
+
+    private static func toolNow(_ arguments: [String]) throws -> String {
         let process = Process()
         let output = Pipe()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")

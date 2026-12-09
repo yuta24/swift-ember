@@ -73,9 +73,7 @@ private func harness(answering answer: @escaping @Sendable () -> LoadPatchResult
         token: server.token,
         buildIdentity: context.identity, moduleName: "Fixture",
         processId: processId, loadedGenerations: [], buildMatchesProcess: true))
-    for _ in 0..<200 where server.currentSession == nil {
-        try await Task.sleep(for: .milliseconds(20))
-    }
+    try await eventually { server.currentSession != nil }
     #expect(server.currentSession != nil, "the handshake never completed", sourceLocation: sourceLocation)
     runtime.responder = { envelope in
         guard envelope.type == "loadPatch" else { return nil }
@@ -215,7 +213,7 @@ private func edit(_ url: URL, to body: String) throws {
     // classify and compile error behind that message.
     let h = try await harness { .loaded(generation: 1, durationMs: 1, registered: 1, refreshed: nil) }
     h.runtime.disconnect()
-    for _ in 0..<200 where h.coordinatorServerHasSession { try await Task.sleep(for: .milliseconds(20)) }
+    try await eventually { !h.coordinatorServerHasSession }
 
     try edit(h.subject, to: #""new""#)
     guard case .rejected(let error) = await h.coordinator.handle(change: h.subject) else {

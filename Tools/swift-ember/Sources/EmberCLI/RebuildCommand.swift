@@ -20,6 +20,12 @@ enum RebuildCommand {
     /// and every build process it launched, even while the watch loop is
     /// suspended awaiting command completion.
     final class Runner: @unchecked Sendable {
+        /// The forced kill and the termination polls. A serial queue rather
+        /// than `DispatchQueue.global()`, whose threads stop at the core count:
+        /// with them all blocked elsewhere, a cancelled rebuild took 10 s to
+        /// stop on a three-core CI runner instead of well under 2.
+        private static let timers = DispatchQueue(label: "dev.swift-ember.rebuild-timers")
+
         private let lock = NSLock()
         private var activeProcessGroup: pid_t?
         private var stopping = false
@@ -43,7 +49,9 @@ enum RebuildCommand {
 
             let waitResult = await withTaskCancellationHandler {
                 await withCheckedContinuation { continuation in
-                    DispatchQueue.global().async {
+                    // On a thread of its own: waitpid blocks for the whole
+                    // build, and neither pool should lose a thread to that.
+                    let waiter = Thread {
                         var status: Int32 = 0
                         var result: pid_t
                         repeat {
@@ -53,6 +61,8 @@ enum RebuildCommand {
                             status: status,
                             error: result == -1 ? errno : 0))
                     }
+                    waiter.name = "dev.swift-ember.rebuild-wait"
+                    waiter.start()
                 }
             } onCancel: {
                 self.cancel()
@@ -100,7 +110,7 @@ enum RebuildCommand {
 
         private func terminate(processGroup pid: pid_t) {
             guard kill(-pid, SIGTERM) == 0 else { return }
-            DispatchQueue.global().asyncAfter(deadline: .now() + 2) { [self] in
+            Self.timers.asyncAfter(deadline: .now() + 2) { [self] in
                 let stillOwned = lock.withLock {
                     stopping && activeProcessGroup == pid
                 }
@@ -114,7 +124,7 @@ enum RebuildCommand {
                 errno = 0
                 if kill(-processGroup, 0) == -1 && errno == ESRCH { return }
                 await withCheckedContinuation { continuation in
-                    DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(100)) {
+                    timers.asyncAfter(deadline: .now() + .milliseconds(100)) {
                         continuation.resume()
                     }
                 }

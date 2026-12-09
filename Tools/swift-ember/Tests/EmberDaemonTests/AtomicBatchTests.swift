@@ -92,9 +92,7 @@ private func atomicHarness(
         token: server.token, buildIdentity: context.identity,
         moduleName: "Fixture", processId: 1,
         loadedGenerations: [], buildMatchesProcess: true))
-    for _ in 0..<200 where server.currentSession == nil {
-        try await Task.sleep(for: .milliseconds(20))
-    }
+    try await eventually { server.currentSession != nil }
     #expect(server.currentSession != nil, "the handshake never completed")
     runtime.responder = { envelope in
         guard envelope.type == "loadPatch",

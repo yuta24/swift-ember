@@ -42,7 +42,7 @@ private func replacementSection(of dylib: URL) throws -> [UInt32] {
     }
 }
 
-@Test(arguments: [1, 3]) func aPatchDeclaresTheReplacementsItEmitted(_ count: Int) throws {
+@Test(arguments: [1, 3]) func aPatchDeclaresTheReplacementsItEmitted(_ count: Int) async throws {
     let members = (0..<count).map { "    func m\($0)() -> Int { \($0) }" }.joined(separator: "\n")
     let baseline = "struct S {\n\(members)\n}"
     let current = baseline.replacingOccurrences(of: "-> Int { ", with: "-> Int { 100 + ")
@@ -53,7 +53,7 @@ private func replacementSection(of dylib: URL) throws -> [UInt32] {
     }
     #expect(plan.replacements.count == count)
 
-    let outcome = try Loop.compileOnly(baseline: baseline, plan: plan)
+    let outcome = try await Loop.compileOnly(baseline: baseline, plan: plan)
     defer { try? FileManager.default.removeItem(at: outcome.work) }
 
     let words = try replacementSection(of: outcome.image)
@@ -116,7 +116,7 @@ private func sectionStart(of dylib: URL) throws -> Int {
 /// original selector and the replacement's own -- and both name the same
 /// implementation. Counting entries said two replacements for one edited
 /// declaration and left every UIKit lifecycle reload reported as unverified.
-@Test func anObjcReplacementArrivesAsOneCategoryImplementation() throws {
+@Test func anObjcReplacementArrivesAsOneCategoryImplementation() async throws {
     let baseline = """
         import Foundation
         class C: NSObject {
@@ -133,7 +133,7 @@ private func sectionStart(of dylib: URL) throws -> Int {
 
     // `@objc` needs Foundation in the patch as well as in the source, which is
     // what the daemon's import forwarding is for.
-    let outcome = try Loop.compileOnly(baseline: baseline, plan: plan, imports: ["import Foundation"])
+    let outcome = try await Loop.compileOnly(baseline: baseline, plan: plan, imports: ["import Foundation"])
     defer { try? FileManager.default.removeItem(at: outcome.work) }
 
     #expect(try replacementSection(of: outcome.image).isEmpty,
@@ -217,7 +217,7 @@ private struct OtoolFailure: Error, CustomStringConvertible {
 /// this is why: the image counts accessors. Counting declarations reported
 /// every `{ get set }` edit as a reload that could not be confirmed, on a
 /// patch that was entirely correct.
-@Test func aGetSetPropertyEmitsOneRecordPerAccessor() throws {
+@Test func aGetSetPropertyEmitsOneRecordPerAccessor() async throws {
     let baseline = """
         class C {
             var storage = 0
@@ -236,7 +236,7 @@ private struct OtoolFailure: Error, CustomStringConvertible {
     #expect(plan.replacements.count == 1, "one declaration changed")
     #expect(plan.replacements.first?.replacementCount == 2, "a getter and a setter")
 
-    let outcome = try Loop.compileOnly(baseline: baseline, plan: plan)
+    let outcome = try await Loop.compileOnly(baseline: baseline, plan: plan)
     defer { try? FileManager.default.removeItem(at: outcome.work) }
 
     let words = try replacementSection(of: outcome.image)

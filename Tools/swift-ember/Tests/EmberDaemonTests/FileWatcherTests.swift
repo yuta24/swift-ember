@@ -255,7 +255,7 @@ private func temporaryRoot() throws -> URL {
     try write("struct Feature { let value = 1 }", to: source)
 
     // An interval no test run will reach: only an event can explain a report.
-    let watcher = FileWatcher(roots: [root], interval: .seconds(60))
+    let watcher = FileWatcher(roots: [root], interval: .seconds(600), backstopInterval: .seconds(600))
     try watcher.prime()
     let log = ChangeLog()
     watcher.start { log.append($0) }
@@ -268,11 +268,16 @@ private func temporaryRoot() throws -> URL {
     let clock = ContinuousClock()
     let saved = clock.now
     try write("struct Feature { let value = 2 }", to: source)
-    let reported = await waitUntil(timeout: .seconds(5)) {
+    // What this proves is that an event, not the interval, woke the loop --
+    // so the bound is a tenth of the interval, not a latency target. The
+    // latency (a 33 ms median) is measured on a quiet machine and kept in
+    // PRD.md. Under a parallel test run FSEvents itself is late: fseventsd
+    // delivered this save 8 s after it on a CI runner busy with compilers.
+    let reported = await waitUntil(timeout: .seconds(60)) {
         log.all.flatMap { $0 }.contains(.init(url: source.standardizedFileURL, kind: .modified))
     }
-    #expect(reported, "no change reported within 5 s; FSEvents did not wake the poll")
-    #expect(clock.now - saved < .seconds(2))
+    #expect(reported, "no change reported within 60 s; FSEvents did not wake the poll")
+    #expect(clock.now - saved < .seconds(60))
 }
 
 @Test func withoutFileSystemEventsTheIntervalStillDrivesDetection() async throws {
@@ -329,8 +334,9 @@ private func temporaryRoot() throws -> URL {
     wakeup.signal()
     let clock = ContinuousClock()
     let start = clock.now
-    await wakeup.wait(for: .seconds(60))
-    #expect(clock.now - start < .seconds(1))
+    await wakeup.wait(for: .seconds(600))
+    // Far short of the 600 s wait: the earlier signal ended it.
+    #expect(clock.now - start < .seconds(60))
     // Consumed: the next wait runs to its interval.
     let second = clock.now
     await wakeup.wait(for: .milliseconds(50))

@@ -4,7 +4,7 @@ import Testing
 /// tests pin the commit boundary; these pin that the one image it commits can
 /// actually resolve cross-file additions and distinct private scopes.
 
-@Test func anAddedHelperInAnotherFileLandsWithItsCaller() {
+@Test func anAddedHelperInAnotherFileLandsWithItsCaller() async {
     let baselines = [
         """
         func subject() -> String { "old" }
@@ -19,7 +19,7 @@ import Testing
     ]
 
     do {
-        let outcome = try Loop.runAtomic(baselines: baselines, currents: currents)
+        let outcome = try await Loop.runAtomic(baselines: baselines, currents: currents)
         #expect(outcome.before == ["g0: old"])
         #expect(outcome.after.suffix(1) == ["g1: new"])
     } catch {
@@ -27,7 +27,7 @@ import Testing
     }
 }
 
-@Test func privateDeclarationsFromTwoFilesRemainDistinct() {
+@Test func privateDeclarationsFromTwoFilesRemainDistinct() async {
     let baselines = [
         """
         private func helper() -> String { "old-a" }
@@ -45,7 +45,7 @@ import Testing
     ]
 
     do {
-        let outcome = try Loop.runAtomic(baselines: baselines, currents: currents)
+        let outcome = try await Loop.runAtomic(baselines: baselines, currents: currents)
         #expect(outcome.before == ["g0: old-a", "g0: old-b"])
         #expect(outcome.after.suffix(2) == ["g1: new-a", "g1: new-b"])
     } catch {
@@ -53,7 +53,7 @@ import Testing
     }
 }
 
-@Test func editingACarriedHelperInAnotherFileReachesItsCaller() {
+@Test func editingACarriedHelperInAnotherFileReachesItsCaller() async {
     let baseline = [
         """
         func subject() -> String { "old" }
@@ -72,14 +72,14 @@ import Testing
     ]
 
     do {
-        let output = try Loop.runAtomicGenerations([baseline, first, second])
+        let output = try await Loop.runAtomicGenerations([baseline, first, second])
         #expect(output == ["g0: old", "g1: first", "g2: second"])
     } catch {
         Issue.record("\(error)")
     }
 }
 
-@Test func replacementsFromTwoModulesLoadFromOneImage() {
+@Test func replacementsFromTwoModulesLoadFromOneImage() async {
     let edits = ["FeatureA", "FeatureB"].enumerated().map { offset, module in
         let condition = "FEATURE_\(offset + 1)"
         return Loop.ModuleEdit(
@@ -106,7 +106,7 @@ import Testing
     }
 
     do {
-        let outcome = try Loop.runCrossModuleAtomic(edits)
+        let outcome = try await Loop.runCrossModuleAtomic(edits)
         #expect(outcome.before == ["g0: old-FeatureA", "g0: old-FeatureB"])
         #expect(outcome.after.suffix(2) == ["g1: new-FeatureA", "g1: new-FeatureB"])
     } catch {

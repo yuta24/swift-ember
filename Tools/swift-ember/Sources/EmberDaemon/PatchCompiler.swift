@@ -648,6 +648,14 @@ private final class Collected: @unchecked Sendable {
 }
 
 package enum Subprocess {
+    /// At most one child per core at a time. The patch coordinator no longer
+    /// runs on the cooperative pool, whose width used to bound this by
+    /// accident; without a bound, tests that each build a patch started
+    /// dozens of compilers at once and a three-core runner stopped making
+    /// progress on anything else. A daemon compiles one patch at a time, so
+    /// it never waits here.
+    private static let slots = DispatchSemaphore(value: max(2, ProcessInfo.processInfo.activeProcessorCount))
+
     struct Result {
         let exitCode: Int32
         let combinedOutput: String
@@ -665,6 +673,8 @@ package enum Subprocess {
         _ executable: String, arguments: [String],
         environment: [String: String]? = nil
     ) throws -> SeparatedResult {
+        slots.wait()
+        defer { slots.signal() }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
@@ -720,6 +730,8 @@ package enum Subprocess {
 
     @discardableResult
     static func run(_ executable: String, arguments: [String]) throws -> Result {
+        slots.wait()
+        defer { slots.signal() }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments

@@ -43,9 +43,7 @@ private func connectedRuntime(to server: IPCServer,
     // Cancellation is asynchronous in Network.framework. The logical session
     // must nevertheless disappear before a rebuild poll can inspect it.
     #expect(server.currentSession == nil)
-    for _ in 0..<100 where server.currentSession != nil {
-        try await Task.sleep(for: .milliseconds(20))
-    }
+    try await eventually { server.currentSession == nil }
     #expect(server.currentSession == nil)
 }
 
@@ -117,8 +115,11 @@ private func connectedRuntime(to server: IPCServer,
                                      expecting: LoadPatchResult.self,
                                      timeout: .milliseconds(300))
     }
+    // The failure this guards against is a call that never returns, so the
+    // bound only has to be finite. It is not a latency target: with the suite
+    // running in parallel, resuming this test can wait seconds for a thread.
     let elapsed = Date().timeIntervalSince(start)
-    #expect(elapsed < 3, "took \(elapsed)s; the timeout did not fire")
+    #expect(elapsed < 30, "took \(elapsed)s; the timeout did not fire")
 }
 
 @Test func losingTheAppFailsRequestsInFlight() async throws {
@@ -134,7 +135,7 @@ private func connectedRuntime(to server: IPCServer,
             payload: LoadPatchRequest(generation: 1, path: "/tmp/x",
                                       buildIdentity: "test-identity", buildUUIDs: [], declarations: []),
             expecting: LoadPatchResult.self,
-            timeout: .seconds(30))
+            timeout: .seconds(120))
     }
 
     try await Task.sleep(for: .milliseconds(200))
@@ -145,7 +146,8 @@ private func connectedRuntime(to server: IPCServer,
         _ = try await pending.value
         Issue.record("the request resolved successfully after the app went away")
     } catch {
-        #expect(Date().timeIntervalSince(start) < 5,
+        // Well short of the 120 s timeout: the disconnect settled it.
+        #expect(Date().timeIntervalSince(start) < 30,
                 "waited \(Date().timeIntervalSince(start))s; the disconnect did not settle the request")
     }
 }
@@ -466,9 +468,11 @@ private final class Reported: @unchecked Sendable {
     let request = LoadPatchRequest(generation: 1, path: "/tmp/x", buildIdentity: "id",
                                    buildUUIDs: [], declarations: ["A.f()"])
     _ = try await server.request(type: "loadPatch", payload: request,
-                                 expecting: LoadPatchResult.self, timeout: .seconds(20))
+                                 expecting: LoadPatchResult.self, timeout: .seconds(120))
     let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
-    #expect(ms < 2000, "the flood stalled the daemon for \(Int(ms)) ms")
+    // The stall this guards against was 32 s and grows with the flood; the
+    // bound separates that from a parallel test run's scheduling delays.
+    #expect(ms < 20_000, "the flood stalled the daemon for \(Int(ms)) ms")
     #expect(server.currentSession != nil, "the flood took the session")
 }
 
@@ -505,11 +509,12 @@ private final class Reported: @unchecked Sendable {
     let start = DispatchTime.now().uptimeNanoseconds
     do {
         _ = try await server.request(type: "loadPatch", payload: request,
-                                     expecting: LoadPatchResult.self, timeout: .seconds(10))
+                                     expecting: LoadPatchResult.self, timeout: .seconds(120))
         Issue.record("expected the request to fail")
     } catch {
+        // Well short of the 120 s timeout: the unreadable reply settled it.
         let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
-        #expect(ms < 1000, "waited \(Int(ms)) ms for an answer it could never read")
+        #expect(ms < 30_000, "waited \(Int(ms)) ms for an answer it could never read")
         #expect("\(error)".contains("upgrade one side"), "was: \(error)")
     }
     #expect(reported.all.contains {
@@ -567,15 +572,11 @@ private final class Reported: @unchecked Sendable {
     try rebuilt.send(type: "hello", payload: Hello(
         token: server.token, buildIdentity: "id", moduleName: "M",
         processId: 2, loadedGenerations: [], buildMatchesProcess: true))
-    for _ in 0..<200 where server.currentSession == nil {
-        try await Task.sleep(for: .milliseconds(20))
-    }
+    try await eventually { server.currentSession != nil }
     #expect(server.currentSession != nil, "the rebuilt runtime should hold the session")
 
     rebuilt.disconnect()
-    for _ in 0..<200 where server.currentSession != nil {
-        try await Task.sleep(for: .milliseconds(20))
-    }
+    try await eventually { server.currentSession == nil }
     do {
         _ = try await server.request(type: "loadPatch", payload: request,
                                      expecting: LoadPatchResult.self, timeout: .seconds(2))
@@ -607,9 +608,7 @@ private final class Reported: @unchecked Sendable {
     try app.send(type: "hello", payload: Hello(
         token: server.token, buildIdentity: "id", moduleName: "M",
         processId: 1, loadedGenerations: [], buildMatchesProcess: true))
-    for _ in 0..<200 where server.currentSession == nil {
-        try await Task.sleep(for: .milliseconds(20))
-    }
+    try await eventually { server.currentSession != nil }
     #expect(server.currentSession != nil)
 
     // Something else on the loopback port, with no token, at an old version.
@@ -631,9 +630,7 @@ private final class Reported: @unchecked Sendable {
     // The app quits normally. The answer is that nothing is connected, not
     // that the app needs rebuilding.
     app.disconnect()
-    for _ in 0..<200 where server.currentSession != nil {
-        try await Task.sleep(for: .milliseconds(20))
-    }
+    try await eventually { server.currentSession == nil }
     let request = LoadPatchRequest(generation: 1, path: "/tmp/x", buildIdentity: "id",
                                    buildUUIDs: [], declarations: [])
     do {
