@@ -119,6 +119,23 @@ jobs:
         run: |
           developer_dir="$(scripts/select-xcode.sh)"
           echo "DEVELOPER_DIR=$developer_dir" >> "$GITHUB_ENV"
+          version="$(DEVELOPER_DIR=$developer_dir xcrun swiftc --version 2>/dev/null \
+            | sed -n 's/.*Apple Swift version \([0-9][0-9.]*\).*/\1/p' | head -1)"
+          test -n "$version" || { echo "could not read a Swift version"; exit 1; }
+          echo "SWIFT_VERSION=$version" >> "$GITHUB_ENV"
+          echo "IMAGE_VERSION=${ImageVersion:-unknown}" >> "$GITHUB_ENV"
+
+      # The tool's own build, SwiftPM's package cache, the module cache and
+      # XcodeApp's DerivedData. Without it every run fetched and compiled
+      # swift-syntax and precompiled 116 SDK modules from nothing. Keyed like
+      # the test jobs, and for the same reasons: by image, because a cache
+      # that outlives an image is never saved again, and by compiler.
+      - name: Cache the smoke build
+        uses: actions/cache@v6
+        with:
+          path: .build/simulator-smoke
+          key: smoke-image${{ env.IMAGE_VERSION }}-swift${{ env.SWIFT_VERSION }}-${{ hashFiles('Package.swift', 'Tools/swift-ember/Package.swift', 'Tools/swift-ember/Package.resolved') }}
+          restore-keys: smoke-image${{ env.IMAGE_VERSION }}-swift${{ env.SWIFT_VERSION }}-
 
       - name: Verify save-to-screen hot reload
         run: python3 scripts/simulator-smoke.py
