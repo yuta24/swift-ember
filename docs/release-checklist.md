@@ -6,9 +6,12 @@ so the app links that tag's runtime. Record the tag, CLI version, Xcode version,
 iPhone model and iOS version, and each outcome in the release verification notes.
 
 - [ ] Pair and unlock a development iPhone with Developer Mode enabled. Find
-  its CoreDevice identifier with `xcrun devicectl list devices`. Build and run
-  `examples/XcodeApp` in Debug on that iPhone using the team's Apple Development
-  identity and a matching provisioning profile. Record the subtotal and
+  its CoreDevice identifier or UDID with `xcrun devicectl list devices`; either
+  works as `--device`. Build and run `examples/XcodeApp` in Debug on that
+  iPhone using the team's Apple Development identity and a matching
+  provisioning profile. The example turns signing off for CI, so pass
+  `DEVELOPMENT_TEAM=<team> CODE_SIGN_STYLE=Automatic CODE_SIGNING_ALLOWED=YES
+  CODE_SIGNING_REQUIRED=YES -allowProvisioningUpdates` to `xcodebuild`. Record the subtotal and
   **Session** value on screen.
 - [ ] Run `swift-ember doctor` and then `swift-ember watch` with
   `--project examples/XcodeApp/XcodeApp.xcodeproj --scheme XcodeApp`,

@@ -105,7 +105,7 @@ public struct Options {
       --derived-data-path <dir>      match xcodebuild's -derivedDataPath
       --sources <dir>[,<dir>...]     default the project's SRCROOT
       --exclude <path>[,<path>...]   omit files or directories from change monitoring
-      --device <CoreDevice-ID>       target a connected physical iOS device
+      --device <CoreDevice-ID>       target a connected physical iOS device (or its UDID)
       --simulator <Simulator-UDID>   target a specific iOS Simulator
       --signing-identity <name|SHA>  override the patch signing identity
       --startup-timeout <seconds>    wait for background startup (default 60)
