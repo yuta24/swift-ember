@@ -117,15 +117,15 @@ func eachOutcomeHasItsOwnExitCode(type: String, extra: String, outcome: String, 
     #expect(doc["event"] == nil)
 }
 
-@Test func noCursorMeansFromNowAndALaterLineIsSeen() async throws {
+@Test func noCursorMeansFromNowAndALaterLineIsSeen() throws {
     let file = EventFile()
     try file.event(1, "reloaded")
-    let writer = Task {
-        try await Task.sleep(for: .milliseconds(100))
+    let writer = concurrently {
+        Thread.sleep(forTimeInterval: 0.1)
         try file.event(2, "error")
     }
     let (code, doc) = try wait(file, after: nil)
-    try await writer.value
+    try writer()
     #expect(code == 3)
     #expect(doc["cursor"] as? String == "100:2")
 }
@@ -141,26 +141,26 @@ func eachOutcomeHasItsOwnExitCode(type: String, extra: String, outcome: String, 
 /// `xcode start` after a build: the old watcher says `stopped`, the record
 /// goes away while the session lock is held, and a new watcher starts with a
 /// new file whose events count from 1 again.
-@Test func aRestartDuringTheWaitIsFollowedToTheNewWatcher() async throws {
+@Test func aRestartDuringTheWaitIsFollowedToTheNewWatcher() throws {
     let file = EventFile()
     try file.event(1, "started")
     try file.event(2, "connected")
     let state = Box(Wait.Probe(watcher: Wait.Watcher(pid: 100, events: file.url), changing: false))
-    let restart = Task {
-        try await Task.sleep(for: .milliseconds(100))
+    let restart = concurrently {
+        Thread.sleep(forTimeInterval: 0.1)
         try file.event(3, "stopped")
-        try await Task.sleep(for: .milliseconds(50))
+        Thread.sleep(forTimeInterval: 0.05)
         state.set(Wait.Probe(watcher: nil, changing: true))
         try file.replace()
         // Written before the new record exists, and numbered from 1.
         try file.event(1, "started", watcher: 101)
-        try await Task.sleep(for: .milliseconds(100))
+        Thread.sleep(forTimeInterval: 0.1)
         state.set(Wait.Probe(watcher: Wait.Watcher(pid: 101, events: file.url), changing: false))
         try file.event(2, "connected", watcher: 101)
         try file.event(3, "reloaded", #","generation":1"#, watcher: 101)
     }
     let (code, doc) = try wait(file, after: EventCursor(pid: 100, seq: 2)) { state.get() }
-    try await restart.value
+    try restart()
     #expect(code == 0)
     #expect(doc["outcome"] as? String == "reloaded")
     #expect(doc["cursor"] as? String == "101:3")
@@ -235,6 +235,23 @@ func eachOutcomeHasItsOwnExitCode(type: String, extra: String, outcome: String, 
     #expect(events[1].object["rebuilding"] as? Bool == true)
     #expect(events.allSatisfy { $0.watcher == getpid() })
     #expect(events[2].object["rebuilding"] == nil)
+}
+
+/// Runs `work` on its own thread while the test blocks in `Wait.run`. Not a
+/// Task: `Wait.run` sleeps synchronously on a cooperative-pool thread, and on
+/// a three-core runner with other suites running the Task never got one.
+/// Returns a join that rethrows what `work` threw.
+private func concurrently(_ work: @escaping @Sendable () throws -> Void) -> () throws -> Void {
+    let done = DispatchSemaphore(value: 0)
+    let failure = Box<String?>(nil)
+    Thread {
+        do { try work() } catch { failure.set(String(describing: error)) }
+        done.signal()
+    }.start()
+    return {
+        done.wait()
+        if let message = failure.get() { throw CocoaError(.fileWriteUnknown, userInfo: ["reason": message]) }
+    }
 }
 
 private final class Box<Value: Sendable>: @unchecked Sendable {
