@@ -61,7 +61,7 @@ import EmberCore
     let runner = RebuildCommand.Runner()
     let task = Task {
         try await runner.run(
-            "trap 'printf term > terminated.txt' TERM; sleep 30 & echo $! > child-pid.txt; wait",
+            "trap 'printf term > terminated.txt' TERM; sleep 120 & echo $! > child-pid.txt; wait",
             in: root)
     }
     for _ in 0..<40 where !FileManager.default.fileExists(atPath: childFile.path) {
@@ -73,7 +73,11 @@ import EmberCore
     let start = Date()
     runner.cancel()
     await #expect(throws: CancellationError.self) { try await task.value }
-    #expect(Date().timeIntervalSince(start) < 5)
+    // Well short of the child's 120 s: cancelling did not wait for it. Not a
+    // latency target -- with the whole suite running in parallel, each
+    // resumption on the way out can wait seconds for a cooperative thread.
+    // That the shell got TERM before the forced kill is checked below.
+    #expect(Date().timeIntervalSince(start) < 20)
 
     var childExists = true
     for _ in 0..<40 {
