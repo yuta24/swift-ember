@@ -155,7 +155,14 @@ def smoke(work, cache, logs):
         timeout=45, log=logs / "ocr-build.log")
 
     project = stage_project(work, ember, device, logs)
-    product = work / "DerivedData/Build/Products/Debug-iphonesimulator/XcodeApp.app"
+    # DerivedData lives beside the build cache rather than in the throwaway
+    # project copy, so CI can keep it: most of this build is 116 SDK modules
+    # precompiled for explicit module builds, the same every run. Products
+    # from an earlier run go first. The checks below look for files the
+    # build writes beside the app, and a stale copy would satisfy them.
+    derived = cache / "DerivedData"
+    shutil.rmtree(derived / "Build/Products", ignore_errors=True)
+    product = derived / "Build/Products/Debug-iphonesimulator/XcodeApp.app"
     bundle = f"dev.swift-ember.XcodeApp.smoke.{uuid.uuid4().hex}"
     simctl = ("xcrun", "simctl")
     stop = (ember, "stop", "--no-config", "--project", project, "--scheme", SCHEME,
@@ -191,7 +198,7 @@ def smoke(work, cache, logs):
         build_started = True
         run(("xcodebuild", "-project", project, "-scheme", SCHEME, "-configuration", "Debug",
              "-destination", f"platform=iOS Simulator,id={device}",
-             "-derivedDataPath", work / "DerivedData", "-clonedSourcePackagesDirPath", work / "SourcePackages",
+             "-derivedDataPath", derived, "-clonedSourcePackagesDirPath", work / "SourcePackages",
              "-packageCachePath", work / "PackageCache", "-resultBundlePath", logs / "XcodeApp.xcresult",
              f"PRODUCT_BUNDLE_IDENTIFIER={bundle}", "build"),
             # Includes the Scheme actions: install, app container lookup and watcher startup.
