@@ -1313,10 +1313,19 @@ final class SimulatorContainer: @unchecked Sendable {
     let deviceIdentifier: String?
     private let lock = NSLock()
     private var cached: URL?
+    /// The data container to use instead of asking `simctl`, for tests.
+    private let containerOverride: URL?
+    private var sessionToken = ""
 
-    init(bundleIdentifier: String, deviceIdentifier: String? = nil) {
+    /// Delivered images kept in the inbox, the same number the device runtime
+    /// keeps in its own. A loaded image stays mapped after its file is gone,
+    /// and without a limit every save of every watch session left one behind.
+    static let retainedPatchCount = 32
+
+    init(bundleIdentifier: String, deviceIdentifier: String? = nil, dataContainer: URL? = nil) {
         self.bundleIdentifier = bundleIdentifier
         self.deviceIdentifier = deviceIdentifier
+        self.containerOverride = dataContainer
     }
 
     /// Forgets the cached path. Called when the app goes away, because a
@@ -1332,6 +1341,7 @@ final class SimulatorContainer: @unchecked Sendable {
     /// to locate, so a third of the whole reload was spent launching `simctl`
     /// to be told the same path again.
     private func dataContainer() throws -> URL {
+        if let containerOverride { return containerOverride }
         if let cached = lock.withLock({ cached }) { return cached }
 
         let result = try Subprocess.run(
@@ -1358,6 +1368,7 @@ final class SimulatorContainer: @unchecked Sendable {
     /// well-known host path is not.
     func writeSession(port: UInt16, token: String, buildIdentity: String,
                       buildUUIDs: [String], beforeWriting: ((URL) throws -> Void)? = nil) throws {
+        lock.withLock { sessionToken = token }
         let documents = try dataContainer().appendingPathComponent("Documents", isDirectory: true)
         // Stable protocol identifier for existing runtimes.
         let session = documents.appendingPathComponent("splice-session.json")
@@ -1373,11 +1384,23 @@ final class SimulatorContainer: @unchecked Sendable {
         let inbox = try dataContainer()
             .appendingPathComponent("Documents", isDirectory: true)
             .appendingPathComponent("Patches", isDirectory: true)
-        let destination = inbox.appendingPathComponent(image.lastPathComponent)
+        // The same reason, and the same name, as the device bridge. A watch
+        // restart begins at g1 again while the app may still be the same
+        // process, and dyld keys loaded images by path: reusing
+        // Patch_001.dylib would hand back the image already loaded and report
+        // a reload that changed nothing. The runtime finds the loaded image by
+        // the last path component, so that is what has to be unique; the local
+        // artifact keeps its inspectable generation name.
+        let token = lock.withLock { sessionToken }
+        let destination = inbox.appendingPathComponent(
+            "\(token.prefix(8))-\(UUID().uuidString)-\(image.lastPathComponent)")
         do {
             try FileManager.default.createDirectory(at: inbox, withIntermediateDirectories: true)
-            try? FileManager.default.removeItem(at: destination)
             try FileManager.default.copyItem(at: image, to: destination)
+            // A copy keeps the source's date, and the pruning below orders by
+            // it.
+            try? FileManager.default.setAttributes([.modificationDate: Date()],
+                                                   ofItemAtPath: destination.path)
         } catch {
             // FileManager throws plain NSErrors. Without translating them here
             // the coordinator's catch-all labelled a full disk or a vanished
@@ -1387,7 +1410,31 @@ final class SimulatorContainer: @unchecked Sendable {
                               reason: "could not copy the patch into the app container: \(error.localizedDescription)",
                               recovery: .restart)
         }
+        prune(inbox, keeping: destination)
         return destination
+    }
+
+    /// Keeps the newest images, and always the one just delivered. Best
+    /// effort: an image that cannot be removed costs disk space, not a reload.
+    private func prune(_ inbox: URL, keeping delivered: URL) {
+        let keys: Set<URLResourceKey> = [.contentModificationDateKey, .isRegularFileKey]
+        guard let files = try? FileManager.default.contentsOfDirectory(
+            at: inbox, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles])
+        else { return }
+        let older = files.filter {
+            $0.lastPathComponent != delivered.lastPathComponent
+                && (try? $0.resourceValues(forKeys: keys).isRegularFile) == true
+        }
+        guard older.count >= Self.retainedPatchCount else { return }
+        let oldestFirst = older.sorted { lhs, rhs in
+            let left = (try? lhs.resourceValues(forKeys: keys).contentModificationDate) ?? .distantPast
+            let right = (try? rhs.resourceValues(forKeys: keys).contentModificationDate) ?? .distantPast
+            if left == right { return lhs.lastPathComponent < rhs.lastPathComponent }
+            return left < right
+        }
+        for file in oldestFirst.dropLast(Self.retainedPatchCount - 1) {
+            try? FileManager.default.removeItem(at: file)
+        }
     }
 }
 
