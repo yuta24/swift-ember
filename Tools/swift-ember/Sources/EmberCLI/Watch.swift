@@ -138,9 +138,14 @@ public enum Watch {
             // Carries the pid: a reconnect from the same process is not a
             // restart, and clearing on one would resume patching exactly the
             // process the flag exists to stop patching.
-            Task { await coordinator.sessionDidConnect(hello: hello) }
             output.report(.connected(processId: hello.processId, bundleIdentifier: hello.moduleName)) {
                 print("connected  pid \(hello.processId), \(hello.moduleName)")
+            }
+            Task {
+                await coordinator.sessionDidConnect(hello: hello)
+                if let restart = await coordinator.takeProcessRestart() {
+                    await reportProcessRestart(restart, output: output, coordinator: coordinator)
+                }
             }
         }
         server.onDisconnect = {
@@ -165,6 +170,9 @@ public enum Watch {
                 throw SimulatorOwnership.Conflict(simulator: selection.identifier,
                                                   bundle: context.bundleIdentifier, owner: owner)
             }
+        }
+        if let restart = await coordinator.takeProcessRestart() {
+            await reportProcessRestart(restart, output: output, coordinator: coordinator)
         }
 
         if !json {
@@ -206,6 +214,9 @@ public enum Watch {
                     do {
                         physicalConnected = try await coordinator.maintainPhysicalSession()
                         consecutiveFailures = 0
+                        if let restart = await coordinator.takeProcessRestart() {
+                            await reportProcessRestart(restart, output: output, coordinator: coordinator)
+                        }
                     } catch {
                         physicalConnected = false
                         consecutiveFailures += 1
@@ -409,7 +420,13 @@ public enum Watch {
                 continue
             }
             let added = Set(guardedBatch.filter { $0.kind == .added }.map(\.url))
-            switch await coordinator.handle(changes: guardedBatch.map(\.url), added: added) {
+            let outcome = await coordinator.handle(changes: guardedBatch.map(\.url), added: added)
+            // A relaunch the save itself noticed is said before what the save
+            // did, which may already be the reload it announces.
+            if let restart = await coordinator.takeProcessRestart() {
+                await reportProcessRestart(restart, output: output, coordinator: coordinator)
+            }
+            switch outcome {
                 case .ignored:
                     continue
                 case .rejected(let error):
@@ -455,6 +472,34 @@ public enum Watch {
                     await coordinator.reportToRuntime(message)
             }
         }
+    }
+
+    /// Says that a relaunched app has none of the patches applied to the
+    /// process before it, and which sources the next save applies again.
+    static func reportProcessRestart(
+        _ restart: ProcessRestart, output: WatchOutput, coordinator: PatchCoordinator
+    ) async {
+        let message = processRestartMessage(restart)
+        output.report(.processRestarted(restart, message: message)) {
+            print("")
+            print(message)
+            print("")
+        }
+        await coordinator.reportToRuntime(RuntimeLogMessage(level: .warning, message: message))
+    }
+
+    static func processRestartMessage(_ restart: ProcessRestart) -> String {
+        let count = restart.pending.count
+        let noun = count == 1 ? "source differs" : "sources differ"
+        let paths = restart.pending.map { "  \($0.path)" }.joined(separator: "\n")
+        return """
+            relaunched  pid \(restart.processId) (was pid \(restart.previousProcessId))
+
+            The app started again from the build, so the changes reloaded into the
+            previous process are not in it. \(count) \(noun) from the build and
+            will be applied again with the next save:
+            \(paths)
+            """
     }
 
     enum RebuildRecoveryError: Error, CustomStringConvertible {

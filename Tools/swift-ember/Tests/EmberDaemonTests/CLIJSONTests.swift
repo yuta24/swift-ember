@@ -47,6 +47,9 @@ private func reloadReport(_ timeline: StageTimeline, withDetails: Bool = false) 
         (.connected(processId: 19, bundleIdentifier: "dev.example.App"), "connected"),
         (.connectionRefused(processId: 20, message: "build mismatch"), "connection_refused"),
         (.disconnected, "disconnected"),
+        (.processRestarted(ProcessRestart(processId: 22, previousProcessId: 19,
+                                          pending: [URL(fileURLWithPath: "/Sources/App.swift")]),
+                           message: "relaunched  pid 22 (was pid 19)"), "process_restarted"),
         (.reloaded(reloadReport(StageTimeline(generation: 1))), "reloaded"),
         (.rejection(rebuild), "rebuild_required"),
         (.rejection(failure), "error"),
@@ -65,10 +68,10 @@ private func reloadReport(_ timeline: StageTimeline, withDetails: Bool = false) 
     let documents = try emitted.map(object)
     #expect(emitted.allSatisfy { $0.last == 10 && !$0.dropLast().contains(10) && !$0.contains(13) })
     #expect(documents.compactMap { $0["type"] as? String } == events.map { $0.1 } + ["stopped"])
-    #expect(documents.compactMap { $0["seq"] as? Int } == Array(1...13))
+    #expect(documents.compactMap { $0["seq"] as? Int } == Array(1...14))
     #expect(documents.allSatisfy { $0["v"] as? Int == 1 })
     let timestamp = ISO8601DateFormatter()
-    #expect(documents.compactMap { $0["at"] as? String }.filter { timestamp.date(from: $0) != nil }.count == 13)
+    #expect(documents.compactMap { $0["at"] as? String }.filter { timestamp.date(from: $0) != nil }.count == 14)
 
     let byType = Dictionary(uniqueKeysWithValues: documents.compactMap { doc in
         (doc["type"] as? String).map { ($0, doc) }
@@ -81,6 +84,10 @@ private func reloadReport(_ timeline: StageTimeline, withDetails: Bool = false) 
     #expect(byType["connected"]?["bundleIdentifier"] as? String == "dev.example.App")
     #expect(byType["connection_refused"]?["processId"] as? Int == 20)
     #expect(byType["connection_refused"]?["message"] as? String == "build mismatch")
+    #expect(byType["process_restarted"]?["processId"] as? Int == 22)
+    #expect(byType["process_restarted"]?["previousProcessId"] as? Int == 19)
+    #expect(byType["process_restarted"]?["paths"] as? [String] == ["/Sources/App.swift"])
+    #expect(byType["process_restarted"]?["message"] as? String == "relaunched  pid 22 (was pid 19)")
     for (type, error) in [("error", failure), ("rebuild_required", rebuild), ("session_uncertain", uncertain)] {
         let doc = try #require(byType[type])
         #expect(doc["stage"] as? String == error.stage.rawValue)

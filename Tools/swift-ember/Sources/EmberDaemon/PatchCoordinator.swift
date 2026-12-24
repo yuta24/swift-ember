@@ -98,6 +98,28 @@ public actor PatchCoordinator {
     /// The process the flag is about. Clearing needs a different one.
     private var uncertainProcess: Int32?
     private var physicalProcessId: Int32?
+    /// The process that `baselines` and `memories` describe: the last one a
+    /// patch was committed for, or the first to connect since the build.
+    ///
+    /// A relaunched app starts from the built binary with no patch in it, so
+    /// when a different process of the same build connects, everything the
+    /// coordinator remembers about the previous one stops being true.
+    private var describedProcess: Int32?
+    /// The build's text of every source a committed patch has overwritten in
+    /// `baselines`, taken just before the first overwrite. Nil text means the
+    /// file did not exist in the build. This is all a relaunch needs to put
+    /// the baselines back, because every other file is still at its build
+    /// text.
+    private var buildTimeSources: [URL: BuildTimeSource] = [:]
+    private struct BuildTimeSource: Sendable {
+        let text: String?
+    }
+    /// Counts resets of the coordinator's view of the process. A patch whose
+    /// answer arrives after a reset was computed for a process that is no
+    /// longer the one described, so it must not be committed.
+    private var processEpoch: UInt64 = 0
+    /// The last relaunch that left sources pending, until `watch` reports it.
+    private var pendingRestart: ProcessRestart?
     /// Suppresses only consecutive duplicates for one running process. A
     /// different message, or an app relaunch with a new pid, makes the same
     /// diagnostic useful again.
@@ -105,6 +127,9 @@ public actor PatchCoordinator {
 
     private var baselines: [URL: String] = [:]
     private var baselineBuildUUIDs: Set<String>?
+    /// The binary's UUIDs when the baselines were taken, verified or not.
+    /// A process of another binary is not a relaunch of this build.
+    private var primedBuildUUIDs: Set<String>?
     /// Build-time snapshots for sources omitted from file watching. They still
     /// participate in cross-file safety checks because their declarations are
     /// present in the running binary. Keeping their original text also avoids
@@ -210,6 +235,7 @@ public actor PatchCoordinator {
         baselineIndexes = [:]
         magicDefaultCallees = [:]
         baselineBuildUUIDs = buildUUIDs.map { Set($0) }
+        primedBuildUUIDs = baselineBuildUUIDs ?? Set(self.buildUUIDs)
         return SourcePreparation(diagnostics: diagnostics, testSources: tests)
     }
 
@@ -227,6 +253,12 @@ public actor PatchCoordinator {
         uncertainProcess = nil
         lastRuntimeLog = nil
         generation = 0
+        // The rebuilt binary contains every source in the new baseline, so
+        // nothing is left to restore when its process is later relaunched.
+        buildTimeSources = [:]
+        describedProcess = nil
+        pendingRestart = nil
+        processEpoch += 1
         simulatorContainer?.invalidate()
         return preparation
     }
@@ -321,7 +353,7 @@ public actor PatchCoordinator {
                                             buildIdentity: context.identity,
                                             buildUUIDs: buildUUIDs)
             if let processId = physicalDevice.connectedProcess() {
-                sessionDidConnect(processId: processId)
+                processDidConnect(processId)
                 physicalProcessId = processId
             }
         } else if let simulatorContainer {
@@ -343,7 +375,7 @@ public actor PatchCoordinator {
     public func maintainPhysicalSession() throws -> Bool {
         guard let physicalDevice else { return false }
         if let processId = physicalDevice.connectedProcess() {
-            sessionDidConnect(processId: processId)
+            processDidConnect(processId)
             physicalProcessId = processId
             return true
         }
@@ -353,7 +385,7 @@ public actor PatchCoordinator {
                                         buildIdentity: context.identity,
                                         buildUUIDs: buildUUIDs)
         if let processId = physicalDevice.connectedProcess() {
-            sessionDidConnect(processId: processId)
+            processDidConnect(processId)
             physicalProcessId = processId
             return true
         }
@@ -429,21 +461,94 @@ public actor PatchCoordinator {
     /// session. Only a different pid is evidence of a new process, which is
     /// the one state this daemon can vouch for without having watched it
     /// become that way.
+    ///
+    /// The same evidence ends what the coordinator remembers about the
+    /// previous process. A relaunched app starts from the built binary with
+    /// no patch in it, so the baselines go back to the build and the session's
+    /// contributions are forgotten; sources that still differ from the build
+    /// wait for the next save, and `takeProcessRestart()` says which. The same
+    /// process reconnecting changes nothing, and neither does a new one when
+    /// nothing had been applied.
     public func sessionDidConnect(processId: Int32) {
-        guard uncertain != nil else { return }
-        guard processId != uncertainProcess else { return }
-        uncertain = nil
-        uncertainProcess = nil
+        processDidConnect(processId)
     }
 
     /// A reconnect clears an uncertain session only when the runtime proves
     /// the current build. A different PID carrying the preceding session
     /// file's UUIDs is not recovery.
     public func sessionDidConnect(hello: Hello) {
-        guard hello.buildIdentity == context.identity,
-              hello.expectedBuildUUIDs == buildUUIDs,
-              hello.buildMatchesProcess else { return }
-        sessionDidConnect(processId: hello.processId)
+        guard provesCurrentBuild(hello) else { return }
+        processDidConnect(hello.processId)
+    }
+
+    /// The relaunch noticed since the last call, if it left sources pending,
+    /// for `watch` to report once. A Simulator app is noticed on connect; a
+    /// device process by the status heartbeat; either one by a save that
+    /// finds a different process connected.
+    public func takeProcessRestart() -> ProcessRestart? {
+        defer { pendingRestart = nil }
+        return pendingRestart
+    }
+
+    private func provesCurrentBuild(_ hello: Hello) -> Bool {
+        hello.buildIdentity == context.identity
+            && hello.expectedBuildUUIDs == buildUUIDs
+            && hello.buildMatchesProcess
+    }
+
+    private func processDidConnect(_ processId: Int32) {
+        if uncertain != nil, processId != uncertainProcess {
+            uncertain = nil
+            uncertainProcess = nil
+        }
+        guard let previous = describedProcess, previous != processId else {
+            describedProcess = processId
+            return
+        }
+        describedProcess = processId
+        // A process of another binary is not a relaunch of this build: the
+        // automatic rebuild's replacement connects before `resetAfterRebuild`
+        // starts its baseline, and after a manual rebuild every save is refused
+        // until the watcher restarts. There is nothing to restore for either.
+        if let primedBuildUUIDs, Set(buildUUIDs) != primedBuildUUIDs { return }
+        restoreBuildBaselines(previous: previous, current: processId)
+    }
+
+    /// Puts the coordinator back where it was at the build, for a process
+    /// that has none of this session's patches.
+    ///
+    /// Deliberately does not reload anything. A relaunch is not a save, and
+    /// the developer may be mid-edit; sources that differ from the build are
+    /// put in the deferred unit of their target, which the next save re-reads
+    /// from disk and applies together with whatever it changed.
+    private func restoreBuildBaselines(previous: Int32, current: Int32) {
+        guard !buildTimeSources.isEmpty else { return }
+        processEpoch += 1
+        let overwritten = buildTimeSources
+        buildTimeSources = [:]
+        memories = [:]
+        var pending: [URL] = []
+        for (url, original) in overwritten.sorted(by: { $0.key.path < $1.key.path }) {
+            if let text = original.text {
+                baselines[url] = text
+            } else {
+                // Created after the build and known only from a patch. The new
+                // process has never seen it, which is the state a file added
+                // since the build is in before its first patch.
+                baselines.removeValue(forKey: url)
+            }
+            baselineIndexes.removeValue(forKey: url)
+            guard let source = try? String(contentsOf: url, encoding: .utf8),
+                  source != original.text,
+                  let resolution = try? resolver.resolve(url).get() else { continue }
+            deferredTargets[targetKey(resolution), default: DeferredTarget()].urls.insert(url)
+            pending.append(url)
+        }
+        guard !pending.isEmpty else { return }
+        let earlier = pendingRestart?.pending ?? []
+        pendingRestart = ProcessRestart(
+            processId: current, previousProcessId: pendingRestart?.previousProcessId ?? previous,
+            pending: Set(earlier).union(pending).sorted { $0.path < $1.path })
     }
 
     /// Records the failure as the reason the session can no longer be
@@ -470,10 +575,11 @@ public actor PatchCoordinator {
         // that will not come.
         if physicalDevice != nil {
             if let current = physicalProcessId, current != process {
-                sessionDidConnect(processId: current)
+                processDidConnect(current)
             }
-        } else if let hello = server.currentSession?.hello, hello.processId != process {
-            sessionDidConnect(hello: hello)
+        } else if let hello = server.currentSession?.hello, hello.processId != process,
+                  provesCurrentBuild(hello) {
+            processDidConnect(hello.processId)
         }
         return error
     }
@@ -585,6 +691,16 @@ public actor PatchCoordinator {
         await handle(changes: [url])
     }
 
+    private func relaunchedDuringLoad(_ generation: UInt64, subject: String) -> EmberError {
+        EmberError(stage: .load, subject: subject,
+                   reason: """
+                       the app was relaunched while g\(generation) was loading. The new process \
+                       starts from the build without this session's patches, so the changed \
+                       sources stay pending and are applied again with the next save.
+                       """,
+                   recovery: .editAndRetry)
+    }
+
     private func buildChangedError() -> EmberError {
         EmberError(stage: .watch, subject: context.linkTarget,
                    reason: "the link target changed after its source baseline was verified. Restart the watcher after rebuilding.",
@@ -608,6 +724,16 @@ public actor PatchCoordinator {
         guard !inputURLs.isEmpty else { return .ignored }
         if let baselineBuildUUIDs, Set(buildUUIDs) != baselineBuildUUIDs {
             return .rejected(buildChangedError())
+        }
+        // Before classifying, so a relaunch the coordinator has not heard of
+        // yet is not compared against the previous process's baselines: a save
+        // of the text that process already had would be dropped as no change.
+        // A Simulator app's connect reaches the coordinator from a task of its
+        // own and can lose that race; reading the session costs nothing. A
+        // device process is read through `devicectl`, so it is checked only
+        // before a patch is built, and otherwise by the status heartbeat.
+        if physicalDevice == nil, let hello = server.currentSession?.hello, provesCurrentBuild(hello) {
+            processDidConnect(hello.processId)
         }
 
         let added = Set(added.map(\.standardizedFileURL))
@@ -957,9 +1083,25 @@ public actor PatchCoordinator {
         // After every source-only filter. A poisoned session should not hide a
         // useful classification error, but no compile or transfer may begin
         // while the process is undescribable.
-        if let physicalDevice, let processId = physicalDevice.connectedProcess() {
-            sessionDidConnect(processId: processId)
-            physicalProcessId = processId
+        //
+        // The connected process is checked here for a Simulator app too. Its
+        // connect reaches the coordinator from a task of its own, so a save
+        // can arrive first; a patch computed against the previous process's
+        // baselines would leave a relaunched one with only the latest delta.
+        let epochBeforeCheck = processEpoch
+        if let physicalDevice {
+            if let processId = physicalDevice.connectedProcess() {
+                processDidConnect(processId)
+                physicalProcessId = processId
+            }
+        } else if let hello = server.currentSession?.hello, provesCurrentBuild(hello) {
+            processDidConnect(hello.processId)
+        }
+        if processEpoch != epochBeforeCheck {
+            // This batch was classified against the previous process's
+            // baselines. Classify it again against the build's, with the
+            // sources the relaunch left pending.
+            return await handle(changes: input, added: added)
         }
         if let uncertain {
             // URLs stay deferred. A later event after relaunch re-reads their
@@ -1018,11 +1160,11 @@ public actor PatchCoordinator {
             // awaited. A device reply names the process that answered it; a
             // socket request is attributed to the session it was written to.
             var recipient = physicalDevice == nil ? nil : physicalProcessId
+            let epochAtSend = processEpoch
             do {
                 if let physicalDevice {
                     let reply = try await physicalDevice.requestLoad(request)
                     recipient = reply.processId
-                    sessionDidConnect(processId: reply.processId)
                     physicalProcessId = reply.processId
                     result = reply.result
                 } else {
@@ -1070,11 +1212,24 @@ public actor PatchCoordinator {
                 throw isUncertain ? poison(failure, process: recipient) : failure
             }
 
+            // Awaiting the answer let other work onto the actor. If a
+            // relaunch was noticed meanwhile, the baselines now describe a
+            // process this image was never computed for; if the answer came
+            // from a process other than the one described, that process loaded
+            // a patch computed for its predecessor. Either way the sources stay
+            // pending for the next save instead of being recorded as applied.
+            guard processEpoch == epochAtSend else { throw relaunchedDuringLoad(next, subject: subject) }
+            if let recipient { processDidConnect(recipient) }
+            guard processEpoch == epochAtSend else { throw relaunchedDuringLoad(next, subject: subject) }
+
             // The only commit point. Nothing above changes the sources the
             // coordinator believes the process represents.
             generation = next
             for target in preparedTargets {
                 for change in target.changes {
+                    if buildTimeSources[change.url] == nil {
+                        buildTimeSources[change.url] = BuildTimeSource(text: baselines[change.url])
+                    }
                     baselines[change.url] = change.current
                     baselineIndexes[change.url] = change.index
                     memories[change.url, default: SessionMemory()].remember(change.plan)
@@ -1233,6 +1388,26 @@ final class SimulatorContainer: @unchecked Sendable {
                               recovery: .restart)
         }
         return destination
+    }
+}
+
+/// A different process of the build being watched connected after patches
+/// had been applied to the one before it.
+///
+/// The new process started from the built binary, so none of those patches
+/// are in it. The coordinator has gone back to the build's baselines; the
+/// sources that still differ from the build are pending and are applied
+/// together with the next save. Nothing is reloaded until then.
+public struct ProcessRestart: Sendable, Equatable {
+    public let processId: Int32
+    public let previousProcessId: Int32
+    /// Sources that differ from the build, sorted by path.
+    public let pending: [URL]
+
+    public init(processId: Int32, previousProcessId: Int32, pending: [URL]) {
+        self.processId = processId
+        self.previousProcessId = previousProcessId
+        self.pending = pending
     }
 }
 

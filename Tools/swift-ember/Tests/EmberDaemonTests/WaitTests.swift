@@ -92,6 +92,18 @@ func eachOutcomeHasItsOwnExitCode(type: String, extra: String, outcome: String, 
     #expect(doc["outcome"] as? String == outcome)
 }
 
+/// A relaunch is said between saves; it is not the outcome of one, so `wait`
+/// keeps waiting and hands it back with the events that came before.
+@Test func aRelaunchNoticeIsNotTheOutcomeOfASave() throws {
+    let file = EventFile()
+    try file.event(1, "process_restarted", #","processId":7,"previousProcessId":6,"paths":["/A.swift"]"#)
+    try file.event(2, "reloaded", #","generation":3"#)
+    let (code, doc) = try wait(file, after: EventCursor(pid: 100, seq: 0))
+    #expect(code == 0)
+    #expect(doc["outcome"] as? String == "reloaded")
+    #expect((doc["events"] as? [[String: Any]])?.compactMap { $0["type"] as? String } == ["process_restarted"])
+}
+
 @Test func aRejectionTheWatcherIsRebuildingForWaitsForTheRebuild() throws {
     let file = EventFile()
     try file.event(1, "rebuild_required", #","rebuilding":true"#)
