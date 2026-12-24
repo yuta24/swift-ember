@@ -388,9 +388,12 @@ func aProcessThatReplacesTheSessionMidLoadIsNotRefused(coordinatorHeardOfIt: Boo
     #expect(redialled.envelopes().isEmpty)
 }
 
-@Test func aNewProcessBeforeAnyPatchSaysNothing() async throws {
+/// Run both ways: told of the connect, and finding it only when the save
+/// arrives, which switches the described process inside `handle`.
+@Test(arguments: [true, false])
+func aNewProcessBeforeAnyPatchSaysNothing(coordinatorHeardOfIt: Bool) async throws {
     let h = try await harness { .loaded(generation: 1, durationMs: 1, registered: 1, refreshed: nil) }
-    let relaunched = try await connectRuntime(to: h, processId: 2)
+    let relaunched = try await connectRuntime(to: h, processId: 2, notify: coordinatorHeardOfIt)
     #expect(await h.coordinator.takeProcessRestart() == nil)
 
     try edit(h.subject, to: #""new""#)
@@ -439,6 +442,34 @@ func aProcessThatReplacesTheSessionMidLoadIsNotRefused(coordinatorHeardOfIt: Boo
     let relaunched = try await connectRuntime(to: h, processId: 2)
     guard case .applied = await h.coordinator.handle(change: h.subject) else {
         Issue.record("the pending change was not applied to the relaunched process")
+        return
+    }
+    #expect(relaunched.envelopes().contains { $0.type == "loadPatch" })
+}
+
+/// The same race before anything was applied. There is nothing to restore,
+/// but the answer still describes a process the coordinator no longer does.
+@Test func aFirstAnswerThatArrivesAfterARelaunchIsNotRecorded() async throws {
+    let h = try await harness { .loaded(generation: 1, durationMs: 1, registered: 1, refreshed: nil) }
+    let outcome = try await saveWithTheLoadInFlight(h, body: #""new""#)
+    let pending = try #require(h.runtime.envelopes().last { $0.type == "loadPatch" })
+
+    await h.coordinator.sessionDidConnect(processId: 2)
+    try h.runtime.send(type: "loadResult",
+                       payload: LoadPatchResult.loaded(generation: 1, durationMs: 1,
+                                                       registered: 1, refreshed: nil),
+                       requestId: pending.requestId)
+    guard case .rejected(let error) = await outcome.value else {
+        Issue.record("an answer from before the relaunch was recorded as applied")
+        return
+    }
+    #expect(error.reason.contains("relaunched"))
+    #expect(await h.coordinator.isUncertain == false)
+    #expect(await h.coordinator.takeProcessRestart() == nil, "nothing had been applied, so there is nothing to announce")
+
+    let relaunched = try await connectRuntime(to: h, processId: 2)
+    guard case .applied = await h.coordinator.handle(change: h.subject) else {
+        Issue.record("the change was not applied to the relaunched process")
         return
     }
     #expect(relaunched.envelopes().contains { $0.type == "loadPatch" })

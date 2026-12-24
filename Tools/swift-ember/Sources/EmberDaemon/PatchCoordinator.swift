@@ -114,9 +114,11 @@ public actor PatchCoordinator {
     private struct BuildTimeSource: Sendable {
         let text: String?
     }
-    /// Counts resets of the coordinator's view of the process. A patch whose
-    /// answer arrives after a reset was computed for a process that is no
-    /// longer the one described, so it must not be committed.
+    /// Counts changes of the process the coordinator describes, and resets of
+    /// what it knows about it. A patch whose answer arrives after either was
+    /// computed for a process that is no longer the one described, so it must
+    /// not be committed. Bumped on every switch to a different process, even
+    /// when nothing had been applied to restore.
     private var processEpoch: UInt64 = 0
     /// The last relaunch that left sources pending, until `watch` reports it.
     private var pendingRestart: ProcessRestart?
@@ -506,6 +508,12 @@ public actor PatchCoordinator {
             return
         }
         describedProcess = processId
+        // Whatever is restored below, an answer still outstanding was computed
+        // for the previous process. Counted here rather than in
+        // `restoreBuildBaselines`, which returns early when no patch has been
+        // committed yet: a relaunch while the first load was in flight left
+        // the epoch alone, and the old process's answer was committed.
+        processEpoch += 1
         // A process of another binary is not a relaunch of this build: the
         // automatic rebuild's replacement connects before `resetAfterRebuild`
         // starts its baseline, and after a manual rebuild every save is refused
@@ -523,7 +531,6 @@ public actor PatchCoordinator {
     /// from disk and applies together with whatever it changed.
     private func restoreBuildBaselines(previous: Int32, current: Int32) {
         guard !buildTimeSources.isEmpty else { return }
-        processEpoch += 1
         let overwritten = buildTimeSources
         buildTimeSources = [:]
         memories = [:]
