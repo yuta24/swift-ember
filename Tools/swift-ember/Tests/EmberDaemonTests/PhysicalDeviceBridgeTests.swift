@@ -42,6 +42,7 @@ private final class DeviceCommandRecorder: @unchecked Sendable {
     private var recordedRuntimeLogToken: String?
     private var runtimeLogTransfersStarted = 0
     private var runtimeLogDelay: TimeInterval = 0
+    private var runtimeLogGate: DispatchSemaphore?
     var runtimeLog: RuntimeLogMessage? { lock.withLock { recordedRuntimeLog } }
     var runtimeLogs: [RuntimeLogMessage] { lock.withLock { recordedRuntimeLogs } }
     var runtimeLogToken: String? { lock.withLock { recordedRuntimeLogToken } }
@@ -51,6 +52,17 @@ private final class DeviceCommandRecorder: @unchecked Sendable {
 
     func delayRuntimeLogs(by interval: TimeInterval) {
         lock.withLock { runtimeLogDelay = interval }
+    }
+
+    /// Holds every runtime-log transfer at its start until
+    /// `releaseRuntimeLogs()`, so a test can queue messages behind one that is
+    /// known to be in progress without guessing how long it takes.
+    func holdRuntimeLogs() {
+        lock.withLock { runtimeLogGate = DispatchSemaphore(value: 0) }
+    }
+
+    func releaseRuntimeLogs() {
+        lock.withLock { runtimeLogGate }?.signal()
     }
 
     func run(_ executable: String, _ arguments: [String]) throws -> Subprocess.Result {
@@ -73,9 +85,15 @@ private final class DeviceCommandRecorder: @unchecked Sendable {
             let request = try JSONDecoder().decode(Envelope.self, from: Data(contentsOf: file))
             if request.type == "runtimeLog" {
                 let command = try request.decode(TestDeviceRuntimeLogCommand.self)
-                let delay = lock.withLock { () -> TimeInterval in
+                let (delay, gate) = lock.withLock { () -> (TimeInterval, DispatchSemaphore?) in
                     runtimeLogTransfersStarted += 1
-                    return runtimeLogDelay
+                    return (runtimeLogDelay, runtimeLogGate)
+                }
+                if let gate {
+                    // Bounded, so a test that fails before releasing does not
+                    // leave the bridge's queue blocked for the rest of the run.
+                    _ = gate.wait(timeout: .now() + 120)
+                    gate.signal()
                 }
                 if delay > 0 { Thread.sleep(forTimeInterval: delay) }
                 lock.withLock {
@@ -221,16 +239,23 @@ private func deviceContext(signingIdentity: String? = "SIGNING") -> BuildContext
     let first = RuntimeLogMessage(level: .success, message: "first result")
     let superseded = RuntimeLogMessage(level: .error, message: "superseded result")
     let latest = RuntimeLogMessage(level: .success, message: "latest result")
-    recorder.delayRuntimeLogs(by: 0.2)
+    // The first transfer is held once it starts, so the next two are queued
+    // while it is known to be in progress. This used to be a 0.2 s delay,
+    // which a busy CI runner could spend before the test sent them.
+    recorder.holdRuntimeLogs()
+    defer { recorder.releaseRuntimeLogs() }
     bridge.sendRuntimeLog(first)
-    try await eventually(every: .milliseconds(10)) { recorder.startedRuntimeLogTransfers > 0 }
+    try await eventually { recorder.startedRuntimeLogTransfers > 0 }
     #expect(recorder.startedRuntimeLogTransfers == 1)
 
     bridge.sendRuntimeLog(superseded)
     bridge.sendRuntimeLog(latest)
+    #expect(recorder.runtimeLogs.isEmpty, "the first transfer finished before it was released")
+    recorder.releaseRuntimeLogs()
 
     try await eventually { recorder.runtimeLogs.last == latest }
     #expect(recorder.runtimeLogs == [first, latest])
+    #expect(recorder.startedRuntimeLogTransfers == 2)
 }
 
 @Test func aPatchSignedByAnotherTeamIsNeverTransferred() throws {

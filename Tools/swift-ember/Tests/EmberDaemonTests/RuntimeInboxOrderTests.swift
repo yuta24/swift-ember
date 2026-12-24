@@ -85,8 +85,11 @@ private actor RuntimeOrderTool {
             for url in Ember.pendingImageOrder(contents) { print(url.lastPathComponent) }
             """.utf8).write(to: main)
         let tool = directory.appendingPathComponent("order")
+        // One frontend process (-wmo) rather than the driver's parallel
+        // batch jobs, so this adds one core's worth of work to a suite that
+        // already runs beside compilers on a three-core CI runner.
         let arguments = ["swiftc", "-swift-version", "6", "-module-name", "EmberRuntime", "-D", "EMBER_ENABLED",
-                         "-o", tool.path] + sources + [main.path]
+                         "-wmo", "-o", tool.path] + sources + [main.path]
         let result = try await awaitBlocking {
             try Subprocess.runSeparated("/usr/bin/xcrun", arguments: arguments)
         }
