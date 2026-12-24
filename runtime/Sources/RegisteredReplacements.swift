@@ -252,8 +252,11 @@ enum RegisteredReplacements {
     ///
     /// Matched on the last component rather than the whole path: the daemon
     /// delivers into the app's container and dyld reports the path it opened,
-    /// and `/private` symlinking makes the two differ on a simulator. Patch
-    /// names are unique per generation, so the component is enough.
+    /// and `/private` symlinking makes the two differ on a simulator. The
+    /// daemon gives every delivered image a name of its own -- session token,
+    /// a UUID, then the generation's file name -- on a simulator as on a
+    /// device, so the component is enough even after a watch restart numbers
+    /// its patches from g1 again.
     private static func header(forImageAt path: String) -> UnsafePointer<mach_header_64>? {
         let name = (path as NSString).lastPathComponent
         for index in 0..<_dyld_image_count() {

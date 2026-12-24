@@ -885,6 +885,10 @@ None of this was visible to the test suite, because every end-to-end test ran
 exactly one generation. `Loop.runGenerations` is the harness that would have
 caught it.
 
+The memory belongs to one process. A rebuild clears it because the new binary
+contains everything; a relaunch clears it because the new process contains
+none of it, and section 17.3 puts the sources it covered back in the queue.
+
 ### 7.3e Atomic multi-file saves
 
 The file watcher reports one complete poll, not a stream of unrelated paths.
@@ -2164,6 +2168,19 @@ runtime re-dials whenever its connection drops --- a suspend and resume in
 the simulator is enough --- so `hello` carries the pid and only a
 different one clears the flag.
 
+The pid recorded is the one the request was handed to, read in the same
+snapshot as the connection it was written to (a device reply names the
+process that answered; before an answer, the process the status file last
+named). It used to be read after the failure, from whatever the session
+said by then, and that was the wrong process both ways: a disconnect clears
+the session before it fails the request, so the flag recorded no process
+and the same pid redialling a second later cleared it; a relaunch that
+replaced the session while the request was outstanding had already
+installed its own pid, so the fresh process was the one refused. If a
+different process of the current build is already connected when the
+failure lands, the flag is cleared at once, because that connect may have
+been processed while there was nothing yet to clear.
+
 ### 17.1 Automatic rebuild recovery
 
 `rebuildCommand` is an explicit opt-in for Tier C outcomes. It is not used for
@@ -2255,6 +2272,47 @@ wrong field --- which is why the count is treated as evidence, the "higher than
 expected" case is not fatal, and
 `Tools/swift-ember/Tests/EmberEndToEndTests/ReplacementSectionTests.swift` pins the layout so a
 change fails there first.
+
+### 17.3 A relaunched process
+
+A relaunched app starts from the built binary with none of the session's
+patches in it. Baselines, `SessionMemory` and carried declarations
+describe the process before it, so they stop being true the moment a
+different pid of the same binary connects. Left in place, a save of a file
+reloaded earlier was dropped as "no change", and later patches were deltas
+against code the new process never received.
+
+The coordinator keeps the build's text of every source a committed patch
+has overwritten in its baselines (a file created after the build is
+remembered as absent). When a different process proves the binary the
+baselines were taken from, it puts those texts back, forgets the session's
+contributions, and adds every source that still differs from the build to
+the deferred unit of its target (section 7.3e). Nothing is reloaded on
+connect: a relaunch is not a save, and the developer may be mid-edit. The
+next save in that target re-reads the pending sources from disk and applies
+them with its own change; `watch` says so at once, naming the files
+(`process_restarted`). The same pid reconnecting changes nothing, and a new
+process before anything was applied is not announced. A process of a
+different binary is not a relaunch: the automatic rebuild's replacement
+connects before the rebuilt baseline is adopted, and after a manual rebuild
+every save is refused until the watcher restarts.
+
+Three races are closed. A Simulator app's connect reaches the coordinator
+from a task of its own, so a save checks the connected process before
+classifying, and again before building an image. A device process is read
+through `devicectl`, so it is checked only before an image is built and by
+the status heartbeat, every 10 seconds while connected. Until the heartbeat
+notices a device relaunch, a save that leaves a file's text unchanged is
+dropped before that check and nothing happens, so on a device the advice is
+to wait for `process_restarted` before saving. And an answer that arrives after a relaunch was
+noticed, or that came from a process other than the one the patch was
+computed for, is not committed: the sources stay pending.
+
+The generation counter continues across a relaunch. The runtime only echoes
+it, and a counter that never repeats within one watcher keeps the
+work-directory artifacts and the `reloaded` events of the previous process
+from being confused with the new one's. An automatic rebuild still starts it
+again, because it starts a new baseline for everything.
 
 ## 18. Observability
 
@@ -2939,9 +2997,18 @@ The core model is now proven. Physical devices use a same-Team-signed dylib
 and CoreDevice application-container transfer. The daemon copies the complete
 image before publishing a request JSON; the runtime writes a response JSON
 after applying the same identity, UUID, registration, and refresh checks used
-by the Simulator socket client. A per-watch session token is included in the
-remote image name so restarting watch cannot make dyld return an older image
-at a reused `Patch_001.dylib` path.
+by the Simulator socket client. A per-watch session token and a UUID are
+included in the remote image name so restarting watch cannot make dyld return
+an older image at a reused `Patch_001.dylib` path.
+
+The Simulator transport names its copy the same way. It used to overwrite
+`Documents/Patches/Patch_NNN.dylib` in the app container, and measured on an
+iOS 27.2 Simulator, a second `dlopen` of a path already loaded returned the
+first image's handle even though the file had been removed and copied again;
+under a unique name the new image loaded. The runtime finds a loaded image's
+header by the last path component, so that component is what has to be unique.
+Because copies no longer replace one another, the inbox keeps the newest 32
+images, the number the device runtime keeps in its own.
 
 ### D-003: Dynamic replacement before machine-code interposition
 

@@ -543,21 +543,48 @@ public final class IPCServer: @unchecked Sendable {
     /// silently stopped the daemon from processing anything else.
     public func request<P: Codable, R: Codable>(type: String, payload: P, expecting: R.Type,
                                                 timeout: Duration = .seconds(10)) async throws -> R {
+        try await requestReportingRecipient(
+            type: type, payload: payload, expecting: expecting, timeout: timeout).result.get()
+    }
+
+    /// `request`, also saying which process the request was handed to.
+    ///
+    /// The recipient is read in the same snapshot as the connection, so it is
+    /// the process that received the request even when the session has gone
+    /// or been replaced by the time the answer, the timeout or the disconnect
+    /// arrives. Reading `currentSession` afterwards cannot say that: a
+    /// disconnect clears the session before it fails the request, and a
+    /// replacement installs its own process first. Nil only when nothing was
+    /// sent because no session existed.
+    public func requestReportingRecipient<P: Codable, R: Codable>(
+        type: String, payload: P, expecting: R.Type, timeout: Duration = .seconds(10)
+    ) async -> (recipient: Int32?, result: Result<R, Error>) {
         // One snapshot: the connection and the session it belongs to have to
         // be the same peer, and read separately they need not be.
-        guard let connection = lock.withLock({ () -> NWConnection? in
-            guard let id = sessionPeer, session != nil else { return nil }
-            return peers[id]?.connection
+        guard let target = lock.withLock({ () -> (connection: NWConnection, processId: Int32)? in
+            guard let id = sessionPeer, let session, let connection = peers[id]?.connection
+            else { return nil }
+            return (connection, session.hello.processId)
         }) else {
             // A runtime that spoke the wrong version is connected but never
             // became the session. Saying which it is turns an unfixable
             // "restart the app" into "rebuild it".
             if let version = lock.withLock({ mismatched?.version }) {
-                throw IPCError.versionMismatch(version)
+                return (nil, .failure(IPCError.versionMismatch(version)))
             }
-            throw IPCError.notConnected
+            return (nil, .failure(IPCError.notConnected))
         }
+        do {
+            let reply = try await send(type: type, payload: payload, over: target.connection,
+                                       timeout: timeout)
+            return (target.processId, Result { try reply.decode(R.self) })
+        } catch {
+            return (target.processId, .failure(error))
+        }
+    }
 
+    private func send<P: Codable>(type: String, payload: P, over connection: NWConnection,
+                                  timeout: Duration) async throws -> Envelope {
         let envelope = try Envelope(type: type, payload: payload)
         let seconds = Double(timeout.components.seconds)
             + Double(timeout.components.attoseconds) / 1e18
@@ -585,7 +612,6 @@ public final class IPCServer: @unchecked Sendable {
                 settle(envelope.requestId, with: .failure(error))
             }
         }
-
-        return try reply.decode(R.self)
+        return reply
     }
 }
