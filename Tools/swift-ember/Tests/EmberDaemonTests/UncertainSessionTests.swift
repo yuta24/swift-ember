@@ -120,14 +120,23 @@ private func connectRuntime(to h: Harness, processId: Int32,
 
 /// Starts a save whose load the connected runtime receives and never answers,
 /// and returns once the request has reached it.
-private func saveWithTheLoadInFlight(_ h: Harness, body: String) async throws -> Task<PatchCoordinator.Outcome, Never> {
+///
+/// The request goes out only after the patch is generated and compiled, which
+/// on a three-core CI runner busy with other compilers took longer than ten
+/// seconds. So this waits on a deadline long enough for that (as `eventually`
+/// does), and when the request never comes it stops the test here: every check
+/// after it is about a load in flight, and would only fail as a consequence.
+private func saveWithTheLoadInFlight(_ h: Harness, body: String,
+                                     sourceLocation: SourceLocation = #_sourceLocation) async throws -> Task<PatchCoordinator.Outcome, Never> {
     h.runtime.responder = nil
     try edit(h.subject, to: body)
     let coordinator = h.coordinator
     let subject = h.subject
     let outcome = Task { await coordinator.handle(change: subject) }
-    let envelope = await h.runtime.waitForEnvelope()
-    #expect(envelope?.type == "loadPatch", "the load request never reached the runtime")
+    let envelope = await h.runtime.waitForEnvelope(timeout: .seconds(120))
+    if envelope?.type != "loadPatch" { outcome.cancel() }
+    try #require(envelope?.type == "loadPatch", "the load request never reached the runtime",
+                 sourceLocation: sourceLocation)
     return outcome
 }
 
@@ -409,7 +418,8 @@ func aProcessThatReplacesTheSessionMidLoadIsNotRefused(coordinatorHeardOfIt: Boo
     let coordinator = h.coordinator
     let subject = h.subject
     let outcome = Task { await coordinator.handle(change: subject) }
-    try await eventually { h.runtime.envelopes().filter { $0.type == "loadPatch" }.count == 2 }
+    // As long as `saveWithTheLoadInFlight` allows: the request follows a compile.
+    try await eventually(timeout: .seconds(120)) { h.runtime.envelopes().filter { $0.type == "loadPatch" }.count == 2 }
     let pending = try #require(h.runtime.envelopes().last { $0.type == "loadPatch" })
 
     // What `watch` does on a relaunch's hello, landing while the request is

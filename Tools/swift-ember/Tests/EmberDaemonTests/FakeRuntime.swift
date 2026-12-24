@@ -76,8 +76,9 @@ final class FakeRuntime: @unchecked Sendable {
     func envelopes() -> [Envelope] { lock.withLock { received } }
 
     func waitForEnvelope(timeout: Duration = .seconds(5)) async -> Envelope? {
-        let deadline = Date().addingTimeInterval(Double(timeout.components.seconds))
-        while Date() < deadline {
+        let clock = ContinuousClock()
+        let deadline = clock.now + timeout
+        while clock.now < deadline {
             if let first = lock.withLock({ received.first }) { return first }
             try? await Task.sleep(for: .milliseconds(20))
         }
