@@ -95,7 +95,7 @@ public enum Ember {
         let contents = (try? FileManager.default.contentsOfDirectory(at: inbox, includingPropertiesForKeys: nil)) ?? []
 
         var reported: [String] = []
-        for url in contents.filter({ $0.pathExtension == "dylib" }).sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+        for url in pendingImageOrder(contents) {
             guard !state.hasLoaded(url.lastPathComponent) else { continue }
             state.markLoaded(url.lastPathComponent)
             let line: String
@@ -115,6 +115,29 @@ public enum Ember {
     }
 
     #if EMBER_ENABLED
+
+    /// The inbox's images in the order they were delivered: oldest
+    /// modification date first, then by name.
+    ///
+    /// Not by name alone. Two images that replace the same declaration both
+    /// stay loaded, and the one loaded last wins, so loading out of order
+    /// leaves the older body running. The daemon names each delivery
+    /// `<token>-<UUID>-Patch_NNN.dylib` so that dyld never sees a path twice,
+    /// and those names sort in no particular order. Hand-placed
+    /// `Patch_NNN.dylib` files, copied one after another, get increasing dates
+    /// too; when two dates are equal their zero-padded names keep generation
+    /// order.
+    static func pendingImageOrder(_ contents: [URL]) -> [URL] {
+        let key = URLResourceKey.contentModificationDateKey
+        let dated = contents.filter { $0.pathExtension == "dylib" }.map { url in
+            (url: url, date: (try? url.resourceValues(forKeys: [key]).contentModificationDate) ?? .distantPast)
+        }
+        return dated.sorted { lhs, rhs in
+            lhs.date == rhs.date
+                ? lhs.url.lastPathComponent < rhs.url.lastPathComponent
+                : lhs.date < rhs.date
+        }.map(\.url)
+    }
 
     // MARK: - Loading
 
