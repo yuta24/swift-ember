@@ -2301,7 +2301,10 @@ Three races are closed. A Simulator app's connect reaches the coordinator
 from a task of its own, so a save checks the connected process before
 classifying, and again before building an image. A device process is read
 through `devicectl`, so it is checked only before an image is built and by
-the status heartbeat. And an answer that arrives after a relaunch was
+the status heartbeat, every 10 seconds while connected. Until the heartbeat
+notices a device relaunch, a save that leaves a file's text unchanged is
+dropped before that check and nothing happens, so on a device the advice is
+to wait for `process_restarted` before saving. And an answer that arrives after a relaunch was
 noticed, or that came from a process other than the one the patch was
 computed for, is not committed: the sources stay pending.
 

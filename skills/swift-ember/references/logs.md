@@ -58,6 +58,11 @@ module, which applies them together with that save's change: save one of
 those files again, even unchanged, and wait for `reloaded`. The text log
 prints `relaunched  pid … (was pid …)` and the same paths.
 
+On a physical device the watcher notices the relaunch only at its next status
+check, up to about 10 seconds later. A save that does not change a file's
+content does nothing before then, so wait for `process_restarted` before
+saving.
+
 ## Applied
 
 A `reloaded` event names the replaced declarations in `declarations`, with the
