@@ -453,9 +453,28 @@ public actor PatchCoordinator {
     /// find the app container" also recommends a restart and leaves the
     /// process untouched; only the paths where a load may have half-happened
     /// come through here.
-    private func poison(_ error: EmberError) -> EmberError {
+    ///
+    /// `process` is the one the request was handed to, recorded before the
+    /// answer was awaited. It used to be read here, after the failure, and by
+    /// then it described the wrong process: a disconnect clears the session
+    /// before it fails the request, so the flag recorded no process and the
+    /// same pid redialling a second later cleared it; a replacement installs
+    /// its own pid first, so the fresh process was the one refused.
+    private func poison(_ error: EmberError, process: Int32?) -> EmberError {
         uncertain = error
-        uncertainProcess = server.currentSession?.hello.processId ?? physicalProcessId
+        uncertainProcess = process
+        // A different process may already have connected while the request
+        // was outstanding, and its connect may already have been processed,
+        // when there was nothing to clear. It is exactly the evidence that
+        // clears the flag, so apply it now rather than wait for a reconnect
+        // that will not come.
+        if physicalDevice != nil {
+            if let current = physicalProcessId, current != process {
+                sessionDidConnect(processId: current)
+            }
+        } else if let hello = server.currentSession?.hello, hello.processId != process {
+            sessionDidConnect(hello: hello)
+        }
         return error
     }
 
@@ -995,20 +1014,28 @@ public actor PatchCoordinator {
                                            buildUUIDs: patchBuildUUIDs,
                                            declarations: declarations.map(\.displayName))
             let result: LoadPatchResult
+            // The process this request is for, fixed before anything is
+            // awaited. A device reply names the process that answered it; a
+            // socket request is attributed to the session it was written to.
+            var recipient = physicalDevice == nil ? nil : physicalProcessId
             do {
                 if let physicalDevice {
                     let reply = try await physicalDevice.requestLoad(request)
+                    recipient = reply.processId
                     sessionDidConnect(processId: reply.processId)
                     physicalProcessId = reply.processId
                     result = reply.result
                 } else {
-                    result = try await server.request(type: "loadPatch", payload: request,
-                                                      expecting: LoadPatchResult.self)
+                    let sent = await server.requestReportingRecipient(
+                        type: "loadPatch", payload: request, expecting: LoadPatchResult.self)
+                    recipient = sent.recipient
+                    result = try sent.result.get()
                 }
             } catch {
                 timeline.record(.load, since: start, success: false)
                 let failure = Self.loadFailure(from: error, subject: subject)
-                throw Self.cannotDescribeProcess(after: error) ? poison(failure) : failure
+                throw Self.cannotDescribeProcess(after: error)
+                    ? poison(failure, process: recipient) : failure
             }
 
             switch result {
@@ -1018,7 +1045,7 @@ public actor PatchCoordinator {
                     throw poison(EmberError(
                         stage: .register, subject: subject,
                         reason: "asked the app to load g\(next) and it answered about g\(echoed)",
-                        recovery: .restart))
+                        recovery: .restart), process: recipient)
                 }
                 if let registered, registered < expected {
                     throw poison(EmberError(
@@ -1026,7 +1053,7 @@ public actor PatchCoordinator {
                         reason: registered == 0
                             ? "the patch loaded and registered no replacements at all"
                             : "the patch registered \(registered) replacements; \(expected) were generated",
-                        recovery: .restart))
+                        recovery: .restart), process: recipient)
                 }
                 verified = registered == expected
                 counted = registered
@@ -1040,7 +1067,7 @@ public actor PatchCoordinator {
                 let isUncertain = Self.cannotDescribeProcess(afterRuntimeStage: stage)
                 let failure = EmberError(stage: stage, subject: subject, reason: message,
                                           recovery: isUncertain ? .restart : .editAndRetry)
-                throw isUncertain ? poison(failure) : failure
+                throw isUncertain ? poison(failure, process: recipient) : failure
             }
 
             // The only commit point. Nothing above changes the sources the

@@ -21,6 +21,7 @@ private struct Harness {
     let subject: URL
     let root: URL
     let server: IPCServer
+    let identity: String
 
     var coordinatorServerHasSession: Bool { server.currentSession != nil }
 }
@@ -81,7 +82,53 @@ private func harness(answering answer: @escaping @Sendable () -> LoadPatchResult
     }
 
     return Harness(coordinator: coordinator, runtime: runtime, subject: subject,
-                   root: root, server: server)
+                   root: root, server: server, identity: context.identity)
+}
+
+/// Answers every load with the generation it was asked for, as the runtime
+/// does, so a session can apply more than one patch.
+private let echoLoaded: @Sendable (Envelope) -> (type: String, payload: Data)? = { envelope in
+    guard envelope.type == "loadPatch",
+          let request = try? envelope.decode(LoadPatchRequest.self) else { return nil }
+    let result = LoadPatchResult.loaded(generation: request.generation, durationMs: 1,
+                                        registered: 1, refreshed: nil)
+    return ("loadResult", try! JSONEncoder().encode(result))
+}
+
+/// Another runtime for the same build: the same app redialling, or a relaunch.
+///
+/// `notify` stands for `watch`, which hands every admitted hello to the
+/// coordinator. It does so from a task of its own, so the coordinator can hear
+/// about the connect before or after a request in flight is settled; leaving
+/// it out exercises the order where it has not heard yet.
+private func connectRuntime(to h: Harness, processId: Int32,
+                            responder: (@Sendable (Envelope) -> (type: String, payload: Data)?)? = echoLoaded,
+                            notify: Bool = true,
+                            sourceLocation: SourceLocation = #_sourceLocation) async throws -> FakeRuntime {
+    let runtime = FakeRuntime(port: h.server.port)
+    runtime.responder = responder
+    #expect(await runtime.connect(), "the second runtime never connected", sourceLocation: sourceLocation)
+    let hello = Hello(token: h.server.token, buildIdentity: h.identity, moduleName: "Fixture",
+                      processId: processId, loadedGenerations: [], buildMatchesProcess: true)
+    try runtime.send(type: "hello", payload: hello)
+    try await eventually { h.server.currentSession?.hello.processId == processId }
+    #expect(h.server.currentSession?.hello.processId == processId,
+            "pid \(processId) never became the session", sourceLocation: sourceLocation)
+    if notify { await h.coordinator.sessionDidConnect(hello: hello) }
+    return runtime
+}
+
+/// Starts a save whose load the connected runtime receives and never answers,
+/// and returns once the request has reached it.
+private func saveWithTheLoadInFlight(_ h: Harness, body: String) async throws -> Task<PatchCoordinator.Outcome, Never> {
+    h.runtime.responder = nil
+    try edit(h.subject, to: body)
+    let coordinator = h.coordinator
+    let subject = h.subject
+    let outcome = Task { await coordinator.handle(change: subject) }
+    let envelope = await h.runtime.waitForEnvelope()
+    #expect(envelope?.type == "loadPatch", "the load request never reached the runtime")
+    return outcome
 }
 
 private func edit(_ url: URL, to body: String) throws {
@@ -161,6 +208,94 @@ private func edit(_ url: URL, to body: String) throws {
     if case .sessionUncertain = await h.coordinator.handle(change: h.subject) {
         Issue.record("still refusing after the app restarted")
     }
+}
+
+// MARK: - Which process a failure is about
+
+/// The runtime redials a second after its socket drops. A crash mid-load is
+/// the one case where that is not the same thing as recovery, so the pid that
+/// received the request has to be the one recorded -- not whatever the session
+/// says after the disconnect has already cleared it.
+@Test func aDisconnectMidLoadStaysPoisonedWhenTheSameProcessRedials() async throws {
+    let h = try await harness { .loaded(generation: 1, durationMs: 1, registered: 1, refreshed: nil) }
+    let outcome = try await saveWithTheLoadInFlight(h, body: #""new""#)
+    h.runtime.disconnect()
+
+    guard case .rejected(let error) = await outcome.value else {
+        Issue.record("expected the disconnect to be reported")
+        return
+    }
+    #expect(error.recovery == .restart)
+    #expect(await h.coordinator.isUncertain)
+
+    let redialled = try await connectRuntime(to: h, processId: 1)
+    #expect(await h.coordinator.isUncertain, "the same pid redialling is not a restart")
+
+    try edit(h.subject, to: #""newer""#)
+    guard case .sessionUncertain = await h.coordinator.handle(change: h.subject) else {
+        Issue.record("patching resumed on the process that may hold half a patch")
+        return
+    }
+    #expect(redialled.envelopes().isEmpty, "nothing may be sent to the undescribable process")
+}
+
+@Test func aDifferentProcessAfterADisconnectMidLoadResumesPatching() async throws {
+    let h = try await harness { .loaded(generation: 1, durationMs: 1, registered: 1, refreshed: nil) }
+    let outcome = try await saveWithTheLoadInFlight(h, body: #""new""#)
+    h.runtime.disconnect()
+    _ = await outcome.value
+    #expect(await h.coordinator.isUncertain)
+
+    let relaunched = try await connectRuntime(to: h, processId: 2)
+    #expect(await h.coordinator.isUncertain == false)
+
+    try edit(h.subject, to: #""newer""#)
+    guard case .applied = await h.coordinator.handle(change: h.subject) else {
+        Issue.record("a relaunched process was still refused")
+        return
+    }
+    #expect(relaunched.envelopes().contains { $0.type == "loadPatch" })
+}
+
+/// A relaunch that connects while the old process still owes an answer
+/// replaces the session, which fails the request. The failure is about the old
+/// process; the new one is exactly what the build says it is.
+@Test(arguments: [true, false])
+func aProcessThatReplacesTheSessionMidLoadIsNotRefused(coordinatorHeardOfIt: Bool) async throws {
+    let h = try await harness { .loaded(generation: 1, durationMs: 1, registered: 1, refreshed: nil) }
+    let outcome = try await saveWithTheLoadInFlight(h, body: #""new""#)
+    let replacement = try await connectRuntime(to: h, processId: 2, notify: coordinatorHeardOfIt)
+
+    guard case .rejected(let error) = await outcome.value else {
+        Issue.record("expected the superseded request to fail")
+        return
+    }
+    #expect(error.recovery == .restart)
+    #expect(await h.coordinator.isUncertain == false,
+            "the process that replaced the one holding the request must not be refused")
+
+    try edit(h.subject, to: #""newer""#)
+    guard case .applied = await h.coordinator.handle(change: h.subject) else {
+        Issue.record("the new process was refused")
+        return
+    }
+    #expect(replacement.envelopes().contains { $0.type == "loadPatch" })
+}
+
+/// A wrong answer is attributed to the process that gave it, whatever has
+/// connected by the time the daemon reads it.
+@Test func aWrongAnswerPoisonsTheProcessThatGaveIt() async throws {
+    let h = try await harness { .loaded(generation: 99, durationMs: 1, registered: 1, refreshed: nil) }
+    try edit(h.subject, to: #""new""#)
+    guard case .rejected(let error) = await h.coordinator.handle(change: h.subject) else {
+        Issue.record("expected the mismatched generation to be refused")
+        return
+    }
+    #expect(error.stage == .register)
+    await h.coordinator.sessionDidConnect(processId: 1)
+    #expect(await h.coordinator.isUncertain)
+    await h.coordinator.sessionDidConnect(processId: 2)
+    #expect(await h.coordinator.isUncertain == false)
 }
 
 // MARK: - Not poisoned
