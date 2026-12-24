@@ -2994,9 +2994,18 @@ The core model is now proven. Physical devices use a same-Team-signed dylib
 and CoreDevice application-container transfer. The daemon copies the complete
 image before publishing a request JSON; the runtime writes a response JSON
 after applying the same identity, UUID, registration, and refresh checks used
-by the Simulator socket client. A per-watch session token is included in the
-remote image name so restarting watch cannot make dyld return an older image
-at a reused `Patch_001.dylib` path.
+by the Simulator socket client. A per-watch session token and a UUID are
+included in the remote image name so restarting watch cannot make dyld return
+an older image at a reused `Patch_001.dylib` path.
+
+The Simulator transport names its copy the same way. It used to overwrite
+`Documents/Patches/Patch_NNN.dylib` in the app container, and measured on an
+iOS 27.2 Simulator, a second `dlopen` of a path already loaded returned the
+first image's handle even though the file had been removed and copied again;
+under a unique name the new image loaded. The runtime finds a loaded image's
+header by the last path component, so that component is what has to be unique.
+Because copies no longer replace one another, the inbox keeps the newest 32
+images, the number the device runtime keeps in its own.
 
 ### D-003: Dynamic replacement before machine-code interposition
 
