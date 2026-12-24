@@ -2164,6 +2164,19 @@ runtime re-dials whenever its connection drops --- a suspend and resume in
 the simulator is enough --- so `hello` carries the pid and only a
 different one clears the flag.
 
+The pid recorded is the one the request was handed to, read in the same
+snapshot as the connection it was written to (a device reply names the
+process that answered; before an answer, the process the status file last
+named). It used to be read after the failure, from whatever the session
+said by then, and that was the wrong process both ways: a disconnect clears
+the session before it fails the request, so the flag recorded no process
+and the same pid redialling a second later cleared it; a relaunch that
+replaced the session while the request was outstanding had already
+installed its own pid, so the fresh process was the one refused. If a
+different process of the current build is already connected when the
+failure lands, the flag is cleared at once, because that connect may have
+been processed while there was nothing yet to clear.
+
 ### 17.1 Automatic rebuild recovery
 
 `rebuildCommand` is an explicit opt-in for Tier C outcomes. It is not used for
