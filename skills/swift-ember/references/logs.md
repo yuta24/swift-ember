@@ -34,7 +34,8 @@ seconds (`--timeout <seconds>` changes this). It prints one object:
 | 5 | `not_running` | No watcher for these target arguments, or it stopped and nothing replaced it. A `reason` means the watcher predates the event file: stop and start it. |
 
 Pass the returned `cursor` to the next `wait`. `events` lists what the watcher
-said before the outcome, such as warnings, a disconnect, or `rebuild_started`.
+said before the outcome, such as warnings, a disconnect, `process_restarted`,
+or `rebuild_started`.
 When the watcher is replaced, for example by the `xcode start` Build
 post-action after a build, `wait` keeps waiting and reads the new watcher from
 its first event, so the cursor stays valid. A failed source scan appears in
@@ -46,6 +47,16 @@ misses a result written before the call, so do not use it after saving.
 A timeout can also mean there was no effective body change, the file is not
 watched, or the runtime disconnected. Look for a `disconnected` event in
 `events`, and read the last lines of the text log.
+
+## App relaunched
+
+A `process_restarted` event means the app was relaunched while the watcher
+kept running. The new process starts from the build, so the edits reloaded
+into the previous one are not in it. Its `paths` are the sources that still
+differ from the build. Nothing is reloaded until the next save in the same
+module, which applies them together with that save's change: save one of
+those files again, even unchanged, and wait for `reloaded`. The text log
+prints `relaunched  pid … (was pid …)` and the same paths.
 
 ## Applied
 

@@ -885,6 +885,10 @@ None of this was visible to the test suite, because every end-to-end test ran
 exactly one generation. `Loop.runGenerations` is the harness that would have
 caught it.
 
+The memory belongs to one process. A rebuild clears it because the new binary
+contains everything; a relaunch clears it because the new process contains
+none of it, and section 17.3 puts the sources it covered back in the queue.
+
 ### 7.3e Atomic multi-file saves
 
 The file watcher reports one complete poll, not a stream of unrelated paths.
@@ -2268,6 +2272,44 @@ wrong field --- which is why the count is treated as evidence, the "higher than
 expected" case is not fatal, and
 `Tools/swift-ember/Tests/EmberEndToEndTests/ReplacementSectionTests.swift` pins the layout so a
 change fails there first.
+
+### 17.3 A relaunched process
+
+A relaunched app starts from the built binary with none of the session's
+patches in it. Baselines, `SessionMemory` and carried declarations
+describe the process before it, so they stop being true the moment a
+different pid of the same binary connects. Left in place, a save of a file
+reloaded earlier was dropped as "no change", and later patches were deltas
+against code the new process never received.
+
+The coordinator keeps the build's text of every source a committed patch
+has overwritten in its baselines (a file created after the build is
+remembered as absent). When a different process proves the binary the
+baselines were taken from, it puts those texts back, forgets the session's
+contributions, and adds every source that still differs from the build to
+the deferred unit of its target (section 7.3e). Nothing is reloaded on
+connect: a relaunch is not a save, and the developer may be mid-edit. The
+next save in that target re-reads the pending sources from disk and applies
+them with its own change; `watch` says so at once, naming the files
+(`process_restarted`). The same pid reconnecting changes nothing, and a new
+process before anything was applied is not announced. A process of a
+different binary is not a relaunch: the automatic rebuild's replacement
+connects before the rebuilt baseline is adopted, and after a manual rebuild
+every save is refused until the watcher restarts.
+
+Three races are closed. A Simulator app's connect reaches the coordinator
+from a task of its own, so a save checks the connected process before
+classifying, and again before building an image. A device process is read
+through `devicectl`, so it is checked only before an image is built and by
+the status heartbeat. And an answer that arrives after a relaunch was
+noticed, or that came from a process other than the one the patch was
+computed for, is not committed: the sources stay pending.
+
+The generation counter continues across a relaunch. The runtime only echoes
+it, and a counter that never repeats within one watcher keeps the
+work-directory artifacts and the `reloaded` events of the previous process
+from being confused with the new one's. An automatic rebuild still starts it
+again, because it starts a new baseline for everything.
 
 ## 18. Observability
 

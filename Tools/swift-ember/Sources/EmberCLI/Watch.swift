@@ -497,7 +497,7 @@ public enum Watch {
 
             The app started again from the build, so the changes reloaded into the
             previous process are not in it. \(count) \(noun) from the build and
-            will be applied again with the next save:
+            will be applied again with the next save in the same module:
             \(paths)
             """
     }

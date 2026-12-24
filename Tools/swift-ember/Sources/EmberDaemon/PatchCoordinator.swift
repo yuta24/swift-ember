@@ -696,7 +696,7 @@ public actor PatchCoordinator {
                    reason: """
                        the app was relaunched while g\(generation) was loading. The new process \
                        starts from the build without this session's patches, so the changed \
-                       sources stay pending and are applied again with the next save.
+                       sources stay pending and are applied again with the next save in their module.
                        """,
                    recovery: .editAndRetry)
     }

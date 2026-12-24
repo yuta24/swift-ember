@@ -634,6 +634,7 @@ process ID.
 | `started` | `sourceRoots`, `buildOutputPaths`, local listener `port`, and `simulator` or `device` when available |
 | `connected` | `processId` and `bundleIdentifier` |
 | `connection_refused` | `message` and, when available, `processId` |
+| `process_restarted` | `processId` of the relaunched app, `previousProcessId`, the pending source `paths`, and `message` |
 | `disconnected`, `stopped` | Common fields only |
 | `reloaded` | `generation`, `declarations`, `carried`, `verified`, `registered`, `refreshed`, `oneShot`, `timings`, and `totalMs` |
 | `error`, `rebuild_required`, `session_uncertain` | `stage`, `subject`, `reason`, `recovery`, and, when available, `suggestion`; `rebuild_required` adds `rebuilding: true` when an automatic rebuild follows |
@@ -645,6 +646,14 @@ process ID.
 `timings` lists only measured stages, each with `generation`, `stage`,
 `durationMs`, and `success`. `recovery` is one of `editAndRetry`, `rebuild`,
 `restart`, `configure`, or `retry`.
+
+`process_restarted` means a different process of the watched build connected
+after patches had been applied to the one before it. A relaunched app starts
+from the build with none of those patches, so the watcher has gone back to the
+build's source baseline. The files in `paths` still differ from the build; they
+are not reloaded on connect, and the next save in the same module applies them
+again together with its own change. It is not the outcome of a save, so
+`wait` lists it in `events`.
 
 Diagnostics and connection events, including `connected`, can precede
 `started`. Startup can fail after emitting events and exit without emitting
