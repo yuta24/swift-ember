@@ -56,7 +56,8 @@ private final class PoisonThenLoadSequence: @unchecked Sendable {
 }
 
 private func atomicHarness(
-    sources: [String], deliveryFailures: Int = 0
+    sources: [String], deliveryFailures: Int = 0,
+    module: String = "Fixture", patchable: Bool = true
 ) async throws -> AtomicHarness {
     let root = FileManager.default.temporaryDirectory
         .appendingPathComponent("ember-atomic-batch-\(UUID().uuidString)")
@@ -78,12 +79,13 @@ private func atomicHarness(
         sdkPath: "/", sdkName: "macosx",
         appBinaryPath: root.appendingPathComponent("app").path,
         moduleSearchPaths: [root.path], extraCompilerFlags: [],
-        sourceRoots: [root.path], bundleIdentifier: "dev.swift-ember.atomic-tests")
+        sourceRoots: [root.path], bundleIdentifier: "dev.swift-ember.atomic-tests",
+        sourceModules: module == "Fixture" ? [:] : [root.path: module])
     let coordinator = PatchCoordinator(
         context: context, server: server,
         workDirectory: root.appendingPathComponent("patches"),
         deliver: { _ in try deliveries.deliver() },
-        inventory: ModuleInventory(keys: ["Fixture": sources.count]))
+        inventory: ModuleInventory(keys: patchable ? [module: sources.count] : [:]))
     try await coordinator.primeBaselines(from: [root])
 
     let runtime = FakeRuntime(port: port)
@@ -652,11 +654,15 @@ private func loadRequests(_ runtime: FakeRuntime) -> [LoadPatchRequest] {
 
     try baselines[1].write(to: harness.subjects[1], atomically: true, encoding: .utf8)
     try baselines[2].write(to: harness.subjects[2], atomically: true, encoding: .utf8)
-    guard case .ignored = await harness.coordinator.handle(
+    // Both reverts complete the return to the app's content, so the poll
+    // answers `unchanged` for both files rather than clearing the deferred
+    // target in silence.
+    guard case .unchanged(let urls) = await harness.coordinator.handle(
         changes: [harness.subjects[1], harness.subjects[2]]) else {
         Issue.record("the observed reverts should clear the deferred target")
         return
     }
+    #expect(urls == [harness.subjects[1], harness.subjects[2]])
     try #"func subject() -> String { "new" }"#
         .write(to: harness.subjects[0], atomically: true, encoding: .utf8)
     guard case .applied(_, _, let carried, _, _, _, _, _) =
@@ -1127,15 +1133,25 @@ func aLocalPackageClientBodyEditIsRefusedBeforePatchBuild(attribute: String) asy
     #expect(generatedSources.contains { $0.contains("@testable import FeatureA") })
     #expect(generatedSources.contains { $0.contains("@testable import FeatureB") })
 
-    // This is a later watcher poll, not the second half of the rejected one.
-    // It should reach LOAD on its own instead of being rejoined with FeatureB
-    // and refused again as a cross-module batch.
+    // Retry just A and fail again. A's report must keep B as a sibling
+    // while the ordinary retry itself stays local to A.
     guard case .rejected(let retryError) = await coordinator.handle(change: sources[0]) else {
         Issue.record("the individual retry unexpectedly loaded without a runtime")
         return
     }
     #expect(retryError.stage == .load)
     #expect(delivery.count == 2)
+
+    // Only the union of both reports can wake B on this revert. Without
+    // it the coordinator returns the pending-save refusal before delivery.
+    try "func value() -> String { \"old-FeatureA\" }"
+        .write(to: sources[0], atomically: true, encoding: .utf8)
+    guard case .rejected(let remaining) = await coordinator.handle(change: sources[0]) else {
+        Issue.record("reverting FeatureA did not retry FeatureB")
+        return
+    }
+    #expect(remaining.stage == .load)
+    #expect(delivery.count == 3)
 }
 
 @Test func aLaterModuleCompileFailureDeliversNoPartialImage() async throws {
@@ -1201,4 +1217,755 @@ func aLocalPackageClientBodyEditIsRefusedBeforePatchBuild(attribute: String) asy
     #expect(error.stage == .compile)
     #expect(error.reason.contains("intentional second-module failure"))
     #expect(delivery.count == 0)
+}
+
+// MARK: - Reverting a reported failure
+
+/// The reported failure's way out is often to put the file back the way the
+/// app runs it. That save used to answer nothing, so `wait` sat out its whole
+/// timeout after the developer had already done the right thing.
+@Test func revertingAFailedEditAnswersUnchangedOnce() async throws {
+    let baselines = [
+        #"func subject() -> String { "old" }"#,
+    ]
+    let harness = try await atomicHarness(sources: baselines, deliveryFailures: .max)
+    defer { harness.stop() }
+    try #"func subject() -> String { "new" }"#
+        .write(to: harness.subjects[0], atomically: true, encoding: .utf8)
+    guard case .rejected(let failure) =
+        await harness.coordinator.handle(change: harness.subjects[0]) else {
+        Issue.record("the injected transfer failure did not reject the save")
+        return
+    }
+    #expect(failure.stage == .transfer)
+
+    try baselines[0].write(to: harness.subjects[0], atomically: true, encoding: .utf8)
+    guard case .unchanged(let urls) =
+        await harness.coordinator.handle(change: harness.subjects[0]) else {
+        Issue.record("the revert of a failed edit did not answer unchanged")
+        return
+    }
+    #expect(urls == [harness.subjects[0]])
+
+    // Once. An unchanged save after that is the silence it always was.
+    guard case .ignored =
+        await harness.coordinator.handle(change: harness.subjects[0]) else {
+        Issue.record("unchanged was answered a second time")
+        return
+    }
+}
+
+/// A refusal answers the same way: putting the refused file back leaves the
+/// app already running the sources, which is a result for `wait`.
+@Test func revertingARefusedEditAnswersUnchanged() async throws {
+    let baselines = [
+        #"struct Unsafe { func value() -> Int { 1 } }"#,
+    ]
+    let harness = try await atomicHarness(sources: baselines, deliveryFailures: .max)
+    defer { harness.stop() }
+    try #"struct Unsafe { var stored = 1; func value() -> Int { 2 } }"#
+        .write(to: harness.subjects[0], atomically: true, encoding: .utf8)
+    guard case .rejected(let refusal) =
+        await harness.coordinator.handle(change: harness.subjects[0]) else {
+        Issue.record("the unsafe edit was not refused")
+        return
+    }
+    #expect(refusal.recovery == .rebuild)
+
+    try baselines[0].write(to: harness.subjects[0], atomically: true, encoding: .utf8)
+    guard case .unchanged(let urls) =
+        await harness.coordinator.handle(change: harness.subjects[0]) else {
+        Issue.record("the revert of a refused edit did not answer unchanged")
+        return
+    }
+    #expect(urls == [harness.subjects[0]])
+}
+
+/// A module that exports no replacement keys refuses the save. That refusal
+/// is reported for the file, so putting it back answers `unchanged` -- it
+/// used to be the one rejection that was never recorded.
+@Test func revertingAnEditInAnUninstrumentedModuleAnswersUnchanged() async throws {
+    let baselines = [
+        #"func subject() -> String { "old" }"#,
+    ]
+    let harness = try await atomicHarness(sources: baselines, deliveryFailures: .max, patchable: false)
+    defer { harness.stop() }
+    try #"func subject() -> String { "new" }"#
+        .write(to: harness.subjects[0], atomically: true, encoding: .utf8)
+    guard case .rejected(let refusal) =
+        await harness.coordinator.handle(change: harness.subjects[0]) else {
+        Issue.record("the uninstrumented module was not refused")
+        return
+    }
+    #expect(refusal.reason.contains("exports no dynamic replacement keys"))
+
+    try baselines[0].write(to: harness.subjects[0], atomically: true, encoding: .utf8)
+    guard case .unchanged(let urls) =
+        await harness.coordinator.handle(change: harness.subjects[0]) else {
+        Issue.record("the revert of the uninstrumented-module refusal did not answer unchanged")
+        return
+    }
+    #expect(urls == [harness.subjects[0]])
+}
+
+/// A module whose compiler settings cannot be read refuses the save the
+/// same way, and its revert answers `unchanged` too.
+@Test func revertingAnEditWithUnreadableCompilerSettingsAnswersUnchanged() async throws {
+    let baselines = [
+        #"func subject() -> String { "old" }"#,
+    ]
+    let harness = try await atomicHarness(sources: baselines, deliveryFailures: .max, module: "Other")
+    defer { harness.stop() }
+    try #"func subject() -> String { "new" }"#
+        .write(to: harness.subjects[0], atomically: true, encoding: .utf8)
+    guard case .rejected(let refusal) =
+        await harness.coordinator.handle(change: harness.subjects[0]) else {
+        Issue.record("the unreadable settings were not refused")
+        return
+    }
+    #expect(refusal.reason.contains("compiler settings are unavailable"))
+
+    try baselines[0].write(to: harness.subjects[0], atomically: true, encoding: .utf8)
+    guard case .unchanged(let urls) =
+        await harness.coordinator.handle(change: harness.subjects[0]) else {
+        Issue.record("the revert of the unreadable-settings refusal did not answer unchanged")
+        return
+    }
+    #expect(urls == [harness.subjects[0]])
+}
+
+/// A file that was never reported stays silent: no-change saves of it are the
+/// non-events they always were.
+@Test func anUnchangedSaveOfAnUnreportedFileStaysSilent() async throws {
+    let baselines = [
+        #"func subject() -> String { "old" }"#,
+    ]
+    let harness = try await atomicHarness(sources: baselines, deliveryFailures: .max)
+    defer { harness.stop() }
+    guard case .ignored =
+        await harness.coordinator.handle(change: harness.subjects[0]) else {
+        Issue.record("an unreported no-change save answered")
+        return
+    }
+}
+
+/// An addition with no caller stays pending, and so does its revert: the app
+/// never ran the addition, but nothing was ever reported for the file, and
+/// `unchanged` exists to close reported failures, not to narrate saves.
+@Test func anUnusedAdditionAndItsRevertStayPendingAndSilent() async throws {
+    let baselines = [
+        #"func subject() -> String { "old" }"#,
+    ]
+    let harness = try await atomicHarness(sources: baselines, deliveryFailures: .max)
+    defer { harness.stop() }
+    try (baselines[0] + "\nfunc helper() -> String { \"unused\" }\n")
+        .write(to: harness.subjects[0], atomically: true, encoding: .utf8)
+    guard case .ignored =
+        await harness.coordinator.handle(change: harness.subjects[0]) else {
+        Issue.record("the addition-only save did not stay pending")
+        return
+    }
+
+    try baselines[0].write(to: harness.subjects[0], atomically: true, encoding: .utf8)
+    guard case .ignored =
+        await harness.coordinator.handle(change: harness.subjects[0]) else {
+        Issue.record("the revert of an unreported addition answered unchanged")
+        return
+    }
+}
+
+/// Reverting only part of a failed batch is not a result: the app does not
+/// represent the sources until the last failed file is back too, and saying
+/// `unchanged` early would end `wait` ahead of the real outcome.
+@Test func revertingOnlyPartOfAFailedBatchStaysPendingUntilTheLastFile() async throws {
+    let baselines = [
+        #"func subject() -> String { "old" }"#,
+        #"func existing() -> String { "existing" }"#,
+    ]
+    let harness = try await atomicHarness(sources: baselines, deliveryFailures: .max)
+    defer { harness.stop() }
+    try #"func subject() -> String { "new" }"#
+        .write(to: harness.subjects[0], atomically: true, encoding: .utf8)
+    try (baselines[1] + "\nfunc helper() -> String { \"new\" }\n")
+        .write(to: harness.subjects[1], atomically: true, encoding: .utf8)
+    guard case .rejected = await harness.coordinator.handle(changes: harness.subjects) else {
+        Issue.record("the injected failure did not reject the batch")
+        return
+    }
+
+    try baselines[0].write(to: harness.subjects[0], atomically: true, encoding: .utf8)
+    guard case .ignored = await harness.coordinator.handle(change: harness.subjects[0]) else {
+        Issue.record("the partial revert answered unchanged")
+        return
+    }
+
+    // The last file's revert is the save that completes the return, and it
+    // is the one that says so.
+    try baselines[1].write(to: harness.subjects[1], atomically: true, encoding: .utf8)
+    guard case .unchanged(let urls) =
+        await harness.coordinator.handle(change: harness.subjects[1]) else {
+        Issue.record("the completing revert did not answer unchanged")
+        return
+    }
+    #expect(urls == [harness.subjects[1]])
+}
+
+/// The whole chain against a live session: the failed save, the `unchanged`
+/// revert, and then a real edit of the same file reloading normally.
+@Test func anEditAfterUnchangedReloadsThroughTheLiveSession() async throws {
+    let baselines = [
+        #"func subject() -> String { "old" }"#,
+    ]
+    let harness = try await atomicHarness(sources: baselines, deliveryFailures: 1)
+    defer { harness.stop() }
+    try #"func subject() -> String { "new" }"#
+        .write(to: harness.subjects[0], atomically: true, encoding: .utf8)
+    guard case .rejected = await harness.coordinator.handle(change: harness.subjects[0]) else {
+        Issue.record("the injected transfer failure did not reject the save")
+        return
+    }
+
+    try baselines[0].write(to: harness.subjects[0], atomically: true, encoding: .utf8)
+    guard case .unchanged = await harness.coordinator.handle(change: harness.subjects[0]) else {
+        Issue.record("the revert of a failed edit did not answer unchanged")
+        return
+    }
+
+    try #"func subject() -> String { "fixed" }"#
+        .write(to: harness.subjects[0], atomically: true, encoding: .utf8)
+    guard case .applied(_, let declarations, _, _, _, _, _, _) =
+        await harness.coordinator.handle(change: harness.subjects[0]) else {
+        Issue.record("the edit after unchanged did not reload")
+        return
+    }
+    #expect(declarations == ["subject()"])
+}
+
+@Test func aRevertRepeatsSessionUncertainUntilRelaunch() async throws {
+    let baselines = [
+        #"func subject() -> String { "old" }"#,
+    ]
+    let harness = try await atomicHarness(sources: baselines)
+    defer { harness.stop() }
+    let replies = PoisonThenLoadSequence()
+    harness.runtime.responder = { envelope in
+        guard envelope.type == "loadPatch",
+              let request = try? envelope.decode(LoadPatchRequest.self) else { return nil }
+        return ("loadResult", try! JSONEncoder().encode(replies.answer(request)))
+    }
+    try #"func subject() -> String { "new" }"#
+        .write(to: harness.subjects[0], atomically: true, encoding: .utf8)
+    guard case .rejected = await harness.coordinator.handle(change: harness.subjects[0]) else {
+        Issue.record("the poisoned load was not reported")
+        return
+    }
+
+    try baselines[0].write(to: harness.subjects[0], atomically: true, encoding: .utf8)
+    guard case .sessionUncertain = await harness.coordinator.handle(change: harness.subjects[0]) else {
+        Issue.record("the revert did not repeat session_uncertain")
+        return
+    }
+    let replacement = try await harness.relaunch()
+    defer { replacement.disconnect() }
+    guard case .unchanged = await harness.coordinator.handle(change: harness.subjects[0]) else {
+        Issue.record("the report was lost before recovery")
+        return
+    }
+    try #"func subject() -> String { "fixed" }"#
+        .write(to: harness.subjects[0], atomically: true, encoding: .utf8)
+    guard case .applied = await harness.coordinator.handle(change: harness.subjects[0]) else {
+        Issue.record("the fresh process could not reload")
+        return
+    }
+}
+
+private extension AtomicHarness {
+    func relaunch() async throws -> FakeRuntime {
+        let replacement = FakeRuntime(port: server.port)
+        #expect(await replacement.connect())
+        let hello = try #require(server.currentSession?.hello)
+        replacement.responder = runtime.responder
+        try replacement.send(type: "hello", payload: Hello(
+            token: server.token, buildIdentity: hello.buildIdentity, moduleName: "Fixture",
+            processId: 2, loadedGenerations: [], buildMatchesProcess: true))
+        try await eventually { server.currentSession?.hello.processId == 2 }
+        return replacement
+    }
+}
+
+@Test func aRelaunchNoticedDuringTheSaveKeepsTheReportedRevert() async throws {
+    let original = "func subject() -> Int { 0 }"
+    let harness = try await atomicHarness(sources: [original])
+    defer { harness.stop() }
+    let file = harness.subjects[0]
+    try "func subject() -> Int { 1 }".write(to: file, atomically: true, encoding: .utf8)
+    guard case .applied = await harness.coordinator.handle(change: file) else {
+        Issue.record("initial patch failed")
+        return
+    }
+    try "struct Replacement {}".write(to: file, atomically: true, encoding: .utf8)
+    guard case .rejected = await harness.coordinator.handle(change: file) else {
+        Issue.record("missing refusal")
+        return
+    }
+    try original.write(to: file, atomically: true, encoding: .utf8)
+    let replacement = try await harness.relaunch()
+    defer { replacement.disconnect() }
+    guard case .unchanged(let files) = await harness.coordinator.handle(change: file) else {
+        Issue.record("the new process runs the build, but the save lost its answer")
+        return
+    }
+    #expect(files == [file])
+}
+
+@Test func aDisconnectedRevertReportsLoadFailure() async throws {
+    let original = "func subject() -> Int { 0 }"
+    let harness = try await atomicHarness(sources: [original])
+    defer { harness.stop() }
+    let file = harness.subjects[0]
+    try "func subject() -> Int { 1 }".write(to: file, atomically: true, encoding: .utf8)
+    guard case .applied = await harness.coordinator.handle(change: file) else {
+        Issue.record("initial patch failed")
+        return
+    }
+    harness.runtime.disconnect()
+    try await eventually { harness.server.currentSession == nil }
+    try "func subject() -> Int { 2 }".write(to: file, atomically: true, encoding: .utf8)
+    guard case .rejected = await harness.coordinator.handle(change: file) else {
+        Issue.record("missing load failure")
+        return
+    }
+    try "func subject() -> Int { 1 }".write(to: file, atomically: true, encoding: .utf8)
+    guard case .rejected(let error) = await harness.coordinator.handle(change: file) else {
+        Issue.record("the disconnected revert did not fail")
+        return
+    }
+    #expect(error.stage == .load)
+    #expect(error.reason.contains("no app is connected"))
+}
+
+/// After a relaunch the changed sources are owed to the fresh process again.
+/// Taking one of them back while another is still owed is not a result: the
+/// relaunched app does not represent the sources yet.
+@Test func aRevertWhileARelaunchStillHasChangesToReapplyStaysSilent() async throws {
+    let baselines = [
+        #"func subject() -> String { "old" }"#,
+        #"func existing() -> String { "existing" }"#,
+    ]
+    let harness = try await atomicHarness(sources: baselines)
+    defer { harness.stop() }
+    try #"func subject() -> String { "new" }"#
+        .write(to: harness.subjects[0], atomically: true, encoding: .utf8)
+    try (baselines[1] + "\nfunc helper() -> String { \"new\" }\n")
+        .write(to: harness.subjects[1], atomically: true, encoding: .utf8)
+    guard case .applied = await harness.coordinator.handle(changes: harness.subjects) else {
+        Issue.record("the batch did not reload")
+        return
+    }
+
+    try "struct Replacement {}".write(to: harness.subjects[0], atomically: true, encoding: .utf8)
+    guard case .rejected = await harness.coordinator.handle(change: harness.subjects[0]) else {
+        Issue.record("missing refusal before relaunch")
+        return
+    }
+    let replacement = try await harness.relaunch()
+    defer { replacement.disconnect() }
+    try baselines[0].write(to: harness.subjects[0], atomically: true, encoding: .utf8)
+    guard case .ignored = await harness.coordinator.handle(change: harness.subjects[0]) else {
+        Issue.record("the revert answered unchanged while a change was still owed to the relaunched app")
+        return
+    }
+    try baselines[1].write(to: harness.subjects[1], atomically: true, encoding: .utf8)
+    guard case .ignored = await harness.coordinator.handle(change: harness.subjects[1]) else {
+        Issue.record("relaunch alone should not report a failure for the helper")
+        return
+    }
+}
+
+private func twoModuleHarness(deliveryFailures: Int = 0) async throws -> AtomicHarness {
+    let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent("ember-atomic-reloaded-silent-\(UUID().uuidString)")
+    let featureA = root.appendingPathComponent("FeatureA", isDirectory: true)
+    let featureB = root.appendingPathComponent("FeatureB", isDirectory: true)
+    try FileManager.default.createDirectory(at: featureA, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: featureB, withIntermediateDirectories: true)
+    let subject = featureA.appendingPathComponent("Subject.swift")
+    let existing = featureB.appendingPathComponent("Existing.swift")
+    let existingBaseline = #"func existing() -> String { "existing" }"#
+    try #"func subject() -> String { "old" }"#
+        .write(to: subject, atomically: true, encoding: .utf8)
+    try existingBaseline.write(to: existing, atomically: true, encoding: .utf8)
+    let image = root.appendingPathComponent("Patch.dylib")
+    try Data().write(to: image)
+
+    let server = try IPCServer()
+    let port = try await server.start()
+    // The two modules arrive the way a foreign module does in a hand-written
+    // context: a `sourceModules` override for membership, and the Xcode
+    // target's flags for the patch compile.
+    let context = BuildContext(
+        moduleName: "App", swiftCompilerPath: "/usr/bin/true",
+        swiftCompilerVersion: "test", targetTriple: "arm64-apple-macosx26.0",
+        sdkPath: "/", sdkName: "macosx",
+        appBinaryPath: root.appendingPathComponent("app").path,
+        moduleSearchPaths: [root.path], extraCompilerFlags: [],
+        sourceRoots: [featureA.path, featureB.path],
+        bundleIdentifier: "dev.swift-ember.reloaded-silent-tests",
+        sourceModules: [featureA.path: "FeatureA", featureB.path: "FeatureB"],
+        xcodeSourceTargets: [
+            .init(directory: featureA.path, module: "FeatureA", compilerFlags: []),
+            .init(directory: featureB.path, module: "FeatureB", compilerFlags: []),
+        ])
+    let deliveries = DeliverySequence(image: image, failures: deliveryFailures)
+    let coordinator = PatchCoordinator(
+        context: context, server: server,
+        workDirectory: root.appendingPathComponent("patches"),
+        deliver: { _ in try deliveries.deliver() },
+        inventory: ModuleInventory(keys: ["FeatureA": 1, "FeatureB": 1]))
+    try await coordinator.primeBaselines(from: [featureA, featureB])
+
+    let runtime = FakeRuntime(port: port)
+    #expect(await runtime.connect(), "the fake runtime never connected")
+    try runtime.send(type: "hello", payload: Hello(
+        token: server.token, buildIdentity: context.identity,
+        moduleName: "App", processId: 1,
+        loadedGenerations: [], buildMatchesProcess: true))
+    try await eventually { server.currentSession != nil }
+    runtime.responder = { envelope in
+        guard envelope.type == "loadPatch",
+              let request = try? envelope.decode(LoadPatchRequest.self) else { return nil }
+        let result = LoadPatchResult.loaded(
+            generation: request.generation, durationMs: 1,
+            registered: request.declarations.count, refreshed: nil)
+        return ("loadResult", try! JSONEncoder().encode(result))
+    }
+
+    return AtomicHarness(coordinator: coordinator, runtime: runtime, server: server,
+                         root: root, subjects: [subject, existing])
+}
+
+@Test func aFailedSingleModuleRetryKeepsTheOtherModuleInTheReport() async throws {
+    let harness = try await twoModuleHarness(deliveryFailures: 2)
+    defer { harness.stop() }
+    let first = harness.subjects[0]
+    let second = harness.subjects[1]
+    let original = try String(contentsOf: first, encoding: .utf8)
+    try #"func subject() -> String { "edited" }"#
+        .write(to: first, atomically: true, encoding: .utf8)
+    try #"func existing() -> String { "still pending" }"#
+        .write(to: second, atomically: true, encoding: .utf8)
+
+    for poll in [[first, second], [first]] {
+        guard case .rejected(let error) = await harness.coordinator.handle(changes: poll),
+              error.stage == .transfer else {
+            Issue.record("expected the image for \(poll) to fail during transfer")
+            return
+        }
+    }
+
+    try original.write(to: first, atomically: true, encoding: .utf8)
+    guard case .applied(_, let declarations, _, _, _, _, _, _) =
+        await harness.coordinator.handle(change: first) else {
+        Issue.record("the second failure erased the other module from the original report")
+        return
+    }
+    #expect(declarations == ["existing()"])
+}
+
+/// A save that reloads records nothing against its files: the recording is
+/// for reports that did not reach the process. The poll spans two modules
+/// here -- the second module's addition has no caller, so only the first
+/// module's edit is in the image and the addition stays pending -- and after
+/// the reload, taking the addition back out must stay silent rather than
+/// answer `unchanged` for a file whose saves were never reported.
+@Test func aReloadedSaveRecordsNothingAgainstItsFiles() async throws {
+    let harness = try await twoModuleHarness()
+    defer { harness.stop() }
+    let coordinator = harness.coordinator
+    let subject = harness.subjects[0]
+    let existing = harness.subjects[1]
+    let existingBaseline = try String(contentsOf: existing, encoding: .utf8)
+    try #"func subject() -> String { "new" }"#
+        .write(to: subject, atomically: true, encoding: .utf8)
+    try (existingBaseline + "\nfunc helper() -> String { \"new\" }\n")
+        .write(to: existing, atomically: true, encoding: .utf8)
+    guard case .applied = await coordinator.handle(changes: [subject, existing]) else {
+        Issue.record("the cross-module batch did not reload")
+        return
+    }
+
+    try existingBaseline.write(to: existing, atomically: true, encoding: .utf8)
+    guard case .ignored = await coordinator.handle(change: existing) else {
+        Issue.record("the revert of an unreported addition answered unchanged")
+        return
+    }
+
+    // Fail each module separately. One revert must not load the other
+    // module or claim the entire source tree is now current.
+    let second = #"func existing() -> String { "updated" }"#
+    try "struct Replacement {}".write(to: subject, atomically: true, encoding: .utf8)
+    try "struct OtherReplacement {}".write(to: existing, atomically: true, encoding: .utf8)
+    for file in [subject, existing] {
+        guard case .rejected = await coordinator.handle(change: file) else {
+            Issue.record("the independent refusal was lost")
+            return
+        }
+    }
+    try #"func subject() -> String { "new" }"#
+        .write(to: subject, atomically: true, encoding: .utf8)
+    guard case .rejected(let pending) = await coordinator.handle(change: subject) else {
+        Issue.record("an unrelated failure is still pending")
+        return
+    }
+    #expect(pending.reason.contains("Existing.swift"))
+    try existingBaseline.write(to: existing, atomically: true, encoding: .utf8)
+    guard case .unchanged = await coordinator.handle(change: existing) else {
+        Issue.record("the independent reports were not cleared")
+        return
+    }
+
+    // A new failure involving both modules must retry the remaining edit
+    // when the other one is taken back, even without another event for it.
+    try second.write(to: existing, atomically: true, encoding: .utf8)
+    try "struct Replacement {}".write(to: subject, atomically: true, encoding: .utf8)
+    guard case .rejected = await coordinator.handle(changes: [subject, existing]) else {
+        Issue.record("the unsafe cross-module batch was not refused")
+        return
+    }
+    try #"func subject() -> String { "new" }"#
+        .write(to: subject, atomically: true, encoding: .utf8)
+    guard case .applied(_, let declarations, _, _, _, _, _, _) =
+        await coordinator.handle(change: subject) else {
+        Issue.record("the remaining module did not reload")
+        return
+    }
+    #expect(declarations == ["existing()"])
+}
+
+private let subjectBaseline = #"func subject() -> String { "old" }"#
+private let siblingBaseline = #"func sibling() -> String { "old" }"#
+private let helperBaseline = #"func helper() -> String { "old" }"#
+
+private func unresolvedHarness(
+    added: Bool, transferFailures: Int = 0, siblingInSameTarget: Bool = false
+) async throws -> AtomicHarness {
+    let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent("ember-unresolved-\(UUID().uuidString)")
+    let featureA = root.appendingPathComponent("FeatureA", isDirectory: true)
+    let featureB = root.appendingPathComponent("FeatureB", isDirectory: true)
+    let other = root.appendingPathComponent("Other", isDirectory: true)
+    try FileManager.default.createDirectory(at: featureA, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: other, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: featureB, withIntermediateDirectories: true)
+    let sibling = (siblingInSameTarget ? featureA : featureB).appendingPathComponent("Sibling.swift")
+    try siblingBaseline.write(to: sibling, atomically: true, encoding: .utf8)
+    let subject = featureA.appendingPathComponent("Subject.swift")
+    try subjectBaseline.write(to: subject, atomically: true, encoding: .utf8)
+    let server = try IPCServer()
+    let port = try await server.start()
+    let context = BuildContext(
+        moduleName: "App", swiftCompilerPath: "/usr/bin/true",
+        swiftCompilerVersion: "test", targetTriple: "arm64-apple-macosx26.0",
+        sdkPath: "/", sdkName: "macosx",
+        appBinaryPath: root.appendingPathComponent("app").path,
+        moduleSearchPaths: [root.path], extraCompilerFlags: [],
+        sourceRoots: [featureA.path, featureB.path, other.path],
+        bundleIdentifier: "dev.swift-ember.unresolved-tests",
+        sourceModules: [featureA.path: "FeatureA", featureB.path: "FeatureB"],
+        xcodeSourceTargets: [
+            .init(directory: featureA.path, module: "FeatureA", compilerFlags: []),
+            .init(directory: featureB.path, module: "FeatureB", compilerFlags: []),
+        ])
+    let image = root.appendingPathComponent("Patch.dylib")
+    try Data().write(to: image)
+    let deliveries = DeliverySequence(image: image, failures: transferFailures)
+    let coordinator = PatchCoordinator(
+        context: context, server: server,
+        workDirectory: root.appendingPathComponent("patches"),
+        deliver: { _ in try deliveries.deliver() },
+        inventory: ModuleInventory(keys: ["FeatureA": 1, "FeatureB": 1]))
+    let newFile = other.appendingPathComponent("Helper.swift")
+    if !added {
+        try helperBaseline.write(to: newFile, atomically: true, encoding: .utf8)
+    }
+    try await coordinator.primeBaselines(from: [featureA, featureB, other])
+    let runtime = FakeRuntime(port: port)
+    #expect(await runtime.connect())
+    try runtime.send(type: "hello", payload: Hello(
+        token: server.token, buildIdentity: context.identity, moduleName: "App",
+        processId: 1, loadedGenerations: [], buildMatchesProcess: true))
+    try await eventually { server.currentSession != nil }
+    runtime.responder = { envelope in
+        guard envelope.type == "loadPatch",
+              let request = try? envelope.decode(LoadPatchRequest.self) else { return nil }
+        let result = LoadPatchResult.loaded(
+            generation: request.generation, durationMs: 1,
+            registered: request.declarations.count, refreshed: nil)
+        return ("loadResult", try! JSONEncoder().encode(result))
+    }
+    try #"func helper() -> String { "new" }"#.write(to: newFile, atomically: true, encoding: .utf8)
+
+    return AtomicHarness(coordinator: coordinator, runtime: runtime, server: server,
+                         root: root, subjects: [subject, sibling, newFile])
+}
+
+private extension AtomicHarness {
+    func expectMembershipRefusal(_ changes: [URL], helper: URL, added: Set<URL> = [],
+                                 recovery: EmberError.Recovery) async {
+        guard case .rejected(let error) = await coordinator.handle(changes: changes, added: added) else {
+            Issue.record("missing source module refusal for \(changes)")
+            return
+        }
+        #expect(error.stage == .classify)
+        #expect(error.recovery == recovery)
+        #expect(error.reason.contains(helper.lastPathComponent))
+    }
+
+    func expectReload(_ file: URL, function: String, version: Int) async throws {
+        try "func \(function)() -> String { \"edit-\(version)\" }"
+            .write(to: file, atomically: true, encoding: .utf8)
+        let outcome = await coordinator.handle(change: file)
+        guard case .applied(_, let declarations, _, _, _, _, _, _) = outcome else {
+            Issue.record("edit \(version) to \(file.lastPathComponent) did not reload: \(outcome)")
+            return
+        }
+        #expect(declarations == ["\(function)()"])
+    }
+}
+
+@Test(arguments: [true, false], [true, false])
+func aRevertOnlyRetriesUnresolvedSourcesFromItsOwnSave(added: Bool, sameSave: Bool) async throws {
+    let harness = try await unresolvedHarness(added: added, transferFailures: sameSave ? 0 : 1)
+    defer { harness.stop() }
+    let subject = harness.subjects[0]
+    let sibling = harness.subjects[1]
+    let helper = harness.subjects[2]
+    let additions: Set<URL> = added ? [helper] : []
+    let recovery: EmberError.Recovery = added ? .rebuild : .configure
+    if !sameSave {
+        await harness.expectMembershipRefusal([helper], helper: helper, added: additions, recovery: recovery)
+    }
+    try #"func subject() -> String { helper() }"#.write(to: subject, atomically: true, encoding: .utf8)
+    if sameSave {
+        await harness.expectMembershipRefusal([subject, helper], helper: helper, added: additions, recovery: recovery)
+    } else {
+        guard case .rejected(let failure) = await harness.coordinator.handle(change: subject),
+              failure.stage == .transfer else {
+            Issue.record("expected the injected transfer failure")
+            return
+        }
+    }
+
+    try subjectBaseline.write(to: subject, atomically: true, encoding: .utf8)
+    if sameSave {
+        await harness.expectMembershipRefusal([subject], helper: helper, recovery: recovery)
+        try await harness.expectReload(subject, function: "subject", version: 1)
+        try helperBaseline.write(to: helper, atomically: true, encoding: .utf8)
+        await harness.expectMembershipRefusal([helper], helper: helper, recovery: recovery)
+        try await harness.expectReload(subject, function: "subject", version: 2)
+        try await harness.expectReload(sibling, function: "sibling", version: 1)
+        return
+    }
+
+    // Only a rejection with rebuild recovery can start an automatic build.
+    let outcome = await harness.coordinator.handle(change: subject)
+    if case .unchanged(let files) = outcome {
+        #expect(files == [subject])
+    } else {
+        Issue.record("expected unchanged, got \(outcome)")
+    }
+    try await harness.expectReload(subject, function: "subject", version: 1)
+    try await harness.expectReload(subject, function: "subject", version: 2)
+    await harness.expectMembershipRefusal([helper], helper: helper, recovery: recovery)
+    try await harness.expectReload(subject, function: "subject", version: 3)
+}
+
+@Test(arguments: [true, false], [true, false])
+func bothRevertOrdersReportTheUnresolvedSiblingAndReleaseBothTargets(
+    added: Bool, firstModuleFirst: Bool
+) async throws {
+    let harness = try await unresolvedHarness(added: added)
+    defer { harness.stop() }
+    let files = Array(harness.subjects.prefix(2))
+    let helper = harness.subjects[2]
+    let recovery: EmberError.Recovery = added ? .rebuild : .configure
+    for (file, name) in zip(files, ["subject", "sibling"]) {
+        try "func \(name)() -> String { helper() }".write(to: file, atomically: true, encoding: .utf8)
+    }
+    await harness.expectMembershipRefusal(files + [helper], helper: helper,
+                                          added: added ? [helper] : [], recovery: recovery)
+    for index in firstModuleFirst ? [0, 1] : [1, 0] {
+        let baseline = index == 0 ? subjectBaseline : siblingBaseline
+        try baseline.write(to: files[index], atomically: true, encoding: .utf8)
+        await harness.expectMembershipRefusal([files[index]], helper: helper, recovery: recovery)
+    }
+    try await harness.expectReload(files[0], function: "subject", version: 1)
+    try await harness.expectReload(files[1], function: "sibling", version: 1)
+}
+
+@Test func aLinkedUnresolvedSourceDoesNotKeepTheRevertedTargetBlocked() async throws {
+    let harness = try await unresolvedHarness(added: true)
+    defer { harness.stop() }
+    let subject = harness.subjects[0]
+    let helper = harness.subjects[2]
+    let link = helper.deletingLastPathComponent().appendingPathComponent("Link.swift")
+    try "func link() -> Int { 1 }".write(to: link, atomically: true, encoding: .utf8)
+    try #"func subject() -> String { "one" }"#.write(to: subject, atomically: true, encoding: .utf8)
+    await harness.expectMembershipRefusal([subject, link], helper: link, added: [link], recovery: .rebuild)
+    await harness.expectMembershipRefusal([helper, link], helper: helper, added: [helper], recovery: .rebuild)
+    try FileManager.default.removeItem(at: link)
+    await harness.coordinator.discardRemovedSourceWithoutBaseline(link)
+    try subjectBaseline.write(to: subject, atomically: true, encoding: .utf8)
+    await harness.expectMembershipRefusal([subject], helper: helper, recovery: .rebuild)
+    try await harness.expectReload(subject, function: "subject", version: 1)
+}
+
+@Test(arguments: [true, false])
+func aPendingEditStillWaitsForItsBlocker(afterSiblingRevert: Bool) async throws {
+    let harness = try await unresolvedHarness(added: false, siblingInSameTarget: true)
+    defer { harness.stop() }
+    let subject = harness.subjects[0]
+    let sibling = harness.subjects[1]
+    let helper = harness.subjects[2]
+    try #"func subject() -> String { helper() }"#.write(to: subject, atomically: true, encoding: .utf8)
+    if afterSiblingRevert {
+        try #"func sibling() -> String { helper() }"#.write(to: sibling, atomically: true, encoding: .utf8)
+        await harness.expectMembershipRefusal([subject, sibling, helper], helper: helper, recovery: .configure)
+        try siblingBaseline.write(to: sibling, atomically: true, encoding: .utf8)
+        await harness.expectMembershipRefusal([sibling], helper: helper, recovery: .configure)
+    } else {
+        await harness.expectMembershipRefusal([subject, helper], helper: helper, recovery: .configure)
+    }
+    try #"func subject() -> String { "different" }"#.write(to: subject, atomically: true, encoding: .utf8)
+    guard case .rejected(let error) = await harness.coordinator.handle(change: subject) else {
+        Issue.record("a second edit bypassed the unresolved sibling")
+        return
+    }
+    #expect(error.recovery == .editAndRetry)
+    #expect(error.reason.contains("Helper.swift"))
+    try subjectBaseline.write(to: subject, atomically: true, encoding: .utf8)
+    await harness.expectMembershipRefusal([subject], helper: helper, recovery: .configure)
+    try await harness.expectReload(subject, function: "subject", version: 1)
+}
+
+@Test func aManualBuildInvalidatesAnUnverifiedRevert() async throws {
+    let baseline = "func subject() -> Int { 0 }"
+    let harness = try await atomicHarness(sources: [baseline])
+    defer { harness.stop() }
+    let file = harness.subjects[0]
+    try "struct Replacement {}".write(to: file, atomically: true, encoding: .utf8)
+    guard case .rejected = await harness.coordinator.handle(change: file) else {
+        Issue.record("the unsafe change was not refused")
+        return
+    }
+    let binary = harness.root.appendingPathComponent("app")
+    try FileManager.default.copyItem(atPath: "/usr/bin/true", toPath: binary.path)
+    #expect(!BuildUUID(binary: binary.path).current().isEmpty)
+    try baseline.write(to: file, atomically: true, encoding: .utf8)
+    guard case .rejected(let failure) = await harness.coordinator.handle(change: file) else {
+        Issue.record("the watcher trusted a stale source baseline")
+        return
+    }
+    #expect(failure.stage == .watch)
+    #expect(failure.recovery == .rebuild)
 }

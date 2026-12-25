@@ -49,6 +49,7 @@ private final class DeviceCommandRecorder: @unchecked Sendable {
     var startedRuntimeLogTransfers: Int { lock.withLock { runtimeLogTransfersStarted } }
     private var response: Data?
     var status: Data?
+    var replyProcessId: Int32 = 42
 
     func delayRuntimeLogs(by interval: TimeInterval) {
         lock.withLock { runtimeLogDelay = interval }
@@ -102,10 +103,12 @@ private final class DeviceCommandRecorder: @unchecked Sendable {
                     recordedRuntimeLogToken = command.token
                 }
             } else {
-                requestToken = try request.decode(TestDeviceLoadCommand.self).token
-                let result = LoadPatchResult.loaded(generation: 1, durationMs: 2,
+                let command = try request.decode(TestDeviceLoadCommand.self)
+                requestToken = command.token
+                let generation = command.request.generation
+                let result = LoadPatchResult.loaded(generation: generation, durationMs: 2,
                                                     registered: 1, refreshed: "layout")
-                let deviceReply = TestDeviceLoadReply(result: result, processId: 42)
+                let deviceReply = TestDeviceLoadReply(result: result, processId: replyProcessId)
                 let reply = try Envelope(type: "loadResult", requestId: request.requestId,
                                          payload: deviceReply)
                 response = try JSONEncoder().encode(reply)
@@ -293,4 +296,72 @@ private func deviceContext(signingIdentity: String? = "SIGNING") -> BuildContext
                                       workDirectory: root, runner: recorder.run)
     #expect(throws: EmberError.self) { _ = try bridge.deliver(image) }
     #expect(recorder.calls.isEmpty)
+}
+
+@Test(arguments: [Int32(42), 43, nil])
+func aDeviceRevertChecksStatusBeforeTheNextHeartbeat(pid: Int32?) async throws {
+    let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent("device-revert-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    let file = root.appendingPathComponent("Subject.swift")
+    try "func subject() -> Int { 0 }".write(to: file, atomically: true, encoding: .utf8)
+    let context = BuildContext(
+        moduleName: "App", swiftCompilerPath: "/usr/bin/true", swiftCompilerVersion: "test",
+        targetTriple: "arm64-apple-ios16.0", sdkPath: "/", sdkName: "iphoneos",
+        appBinaryPath: root.appendingPathComponent("app").path, moduleSearchPaths: [],
+        extraCompilerFlags: [], sourceRoots: [root.path], bundleIdentifier: "dev.example.App",
+        deviceIdentifier: "DEVICE-ID", codeSigningIdentity: "SIGNING")
+    let server = try IPCServer()
+    defer { server.stop() }
+    let recorder = DeviceCommandRecorder()
+    let bridge = PhysicalDeviceBridge(context: context, workDirectory: root, runner: recorder.run)
+    let coordinator = PatchCoordinator(
+        context: context, server: server, workDirectory: root.appendingPathComponent("patches"),
+        deliver: { $0 }, inventory: ModuleInventory(keys: ["App": 1]),
+        buildUUIDs: ["uuid"], deviceBridge: bridge)
+    try await coordinator.primeBaselines(from: [root])
+    func status(_ pid: Int32) throws -> Data {
+        try JSONEncoder().encode(TestDeviceStatus(
+            protocolVersion: EmberProtocol.version, token: server.token,
+            buildIdentity: context.identity, processId: pid,
+            loadedGenerations: [], expectedBuildUUIDs: ["uuid"], buildMatchesProcess: true))
+    }
+    recorder.status = try status(42)
+    try await coordinator.announceSession()
+    let patch = "func subject() -> Int { 1 }"
+    try patch.write(to: file, atomically: true, encoding: .utf8)
+    guard case .applied = await coordinator.handle(change: file) else {
+        Issue.record("the device patch did not load")
+        return
+    }
+    try "struct Replacement {}".write(to: file, atomically: true, encoding: .utf8)
+    guard case .rejected = await coordinator.handle(change: file) else {
+        Issue.record("missing refusal")
+        return
+    }
+    recorder.status = try pid.map(status)
+    recorder.replyProcessId = pid ?? 42
+    try patch.write(to: file, atomically: true, encoding: .utf8)
+    let result = await coordinator.handle(change: file)
+    if pid == 42 {
+        guard case .unchanged(let files) = result else {
+            Issue.record("the original device process still has the patch")
+            return
+        }
+        #expect(files == [file])
+    } else if pid != nil {
+        #expect(await coordinator.takeProcessRestart()?.pending == [file])
+        guard case .applied(let generation, _, _, _, _, _, _, _) = result else {
+            Issue.record("the replacement process did not receive the reverted patch")
+            return
+        }
+        #expect(generation == 2)
+    } else {
+        guard case .rejected(let error) = result else {
+            Issue.record("a missing device status should fail the revert")
+            return
+        }
+        #expect(error.stage == .load)
+    }
 }

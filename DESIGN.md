@@ -924,6 +924,42 @@ requiring another save of the other files. Targets from different modules join
 one image only when the same watcher poll touches them; a later retry of one
 target does not silently pull in an unrelated deferred target.
 
+On failure, the coordinator records the deferred files together, excluding
+files that already matched the process. When a reported file returns to its
+baseline, the same poll retries the outstanding members of that failed save,
+including siblings in other modules. A separate failure in another
+module stays pending until the developer saves that module.
+
+An unowned source can block the targets touched by its poll. That includes
+targets already waiting on another file in the poll. For example, saving A
+with V and then U with V can make A wait for U even if A and U were never
+saved together. A later save in the same module can also add a blocker to
+the module's pending edits. A retry can too: when one save undoes A and
+edits another module, checking A's blockers again makes that module wait
+for U until its edit is undone. An unowned source saved alone with no link
+to a pending target stays independent.
+
+On a revert, the coordinator checks the affected targets' unresolved
+blockers again. It returns the membership refusal even when every edit has
+been undone. Each file matching the process leaves its deferred target and
+its failure report. Removing the last file drops that target's blockers.
+Each remaining target keeps its own blockers until its edits are undone or
+the blocking sources become safe.
+
+Before returning `unchanged`, the coordinator checks the UUIDs captured at
+startup, the current Simulator handshake or device status, and the session's
+health. The device check runs only for a possible answer or recovery from an
+uncertain session, in addition to the normal patch and heartbeat checks.
+A new process restores the build baselines and triggers reclassification.
+A missing process or uncertain session preserves the report, unless the
+same save also holds an unowned source: that refusal comes first and drops
+the reverted files' reports without checking the process, so saving them
+again stays silent. Once all deferred
+edits have cleared, `unchanged` names the reverted files and ends `wait`
+with exit 0. A reload clears the reports for the files it applied. An unused
+addition may be named if it was pending in a target that failed and its
+revert clears the last edit.
+
 An addition-only save has no replacement record and cannot affect the running
 process by itself. The coordinator holds that source URL until a later
 observable change in the same module can carry it. Once loaded, every later

@@ -609,7 +609,7 @@ swift-ember wait --after 81234:5
 
   | Exit | `outcome` |
   | --- | --- |
-  | 0 | `reloaded`, or `rebuilt` by an automatic rebuild |
+  | 0 | `reloaded`, `unchanged`, or `rebuilt` by an automatic rebuild |
   | 2 | `rebuild_required` or `rebuild_failed` |
   | 3 | `error` or `session_uncertain` |
   | 4 | `timed_out` |
@@ -617,6 +617,12 @@ swift-ember wait --after 81234:5
 
   A `rebuild_required` event with `rebuilding: true` is followed by the
   automatic rebuild, so `wait` reports the rebuild's result instead.
+  `unchanged` means the watcher confirmed a connected process of the
+  expected build and the reverted files match its source baseline. It emits
+  this once for a reported failure when no other watched edits are pending.
+  A partial revert can reload the remaining edits or repeat a refusal.
+  Older `wait` clients skip `unchanged` and time out (4) if no other result
+  follows. JSON consumers that enumerate `outcome` values should add it.
 - `watch` writes newline-delimited JSON (NDJSON) to stdout and flushes each
   line. Each event has an increasing `seq` starting at 1 and an ISO 8601
   timestamp in `at`. Rebuild commands send both of their output streams to
@@ -637,6 +643,7 @@ process ID.
 | `process_restarted` | `processId` of the relaunched app, `previousProcessId`, the pending source `paths`, and `message` |
 | `disconnected`, `stopped` | Common fields only |
 | `reloaded` | `generation`, `declarations`, `carried`, `verified`, `registered`, `refreshed`, `oneShot`, `timings`, and `totalMs` |
+| `unchanged` | `paths` of the sources put back to the running app's content, resolving a reported failure or rejection |
 | `error`, `rebuild_required`, `session_uncertain` | `stage`, `subject`, `reason`, `recovery`, and, when available, `suggestion`; `rebuild_required` adds `rebuilding: true` when an automatic rebuild follows |
 | `warning`, `rebuild_failed` | `message` |
 | `rebuild_started` | `directory` |

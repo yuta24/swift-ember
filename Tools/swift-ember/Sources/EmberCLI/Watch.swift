@@ -429,6 +429,13 @@ public enum Watch {
             switch outcome {
                 case .ignored:
                     continue
+                case .unchanged(let urls):
+                    let message = unchangedMessage(urls)
+                    output.report(.unchanged(paths: urls.map(\.path))) {
+                        print(message)
+                    }
+                    await coordinator.reportToRuntime(RuntimeLogMessage(
+                        level: .success, message: message))
                 case .rejected(let error):
                     output.report(.rejection(error, rebuilding: willRebuild(error))) {
                         print("")
@@ -472,6 +479,13 @@ public enum Watch {
                     await coordinator.reportToRuntime(message)
             }
         }
+    }
+
+    /// One line, because that is all this outcome needs: the file is back to
+    /// the content the app already runs, and there is nothing to do about it.
+    static func unchangedMessage(_ urls: [URL]) -> String {
+        let names = urls.map { $0.lastPathComponent }.joined(separator: ", ")
+        return "unchanged  \(names); the app is already running this content"
     }
 
     /// Says that a relaunched app has none of the patches applied to the

@@ -162,6 +162,10 @@ enum WatchEvent {
     /// `rebuilding` says the watcher is about to run its rebuild command for
     /// this rejection, so `rebuild_completed` or `rebuild_failed` follows.
     case rebuildRequired(EmberError, rebuilding: Bool = false)
+    /// A file whose failure or rejection was reported was put back to the
+    /// content the app already runs, and nothing is pending anywhere. The
+    /// sources and the process agree again.
+    case unchanged(paths: [String])
     case error(EmberError)
     case sessionUncertain(EmberError)
     case warning(String)
@@ -229,6 +233,9 @@ private struct WatchLine: Encodable {
             type = "rebuild_required"
             try error.encode(to: encoder)
             if rebuilding { try fields.encode(true, forKey: .rebuilding) }
+        case .unchanged(let paths):
+            type = "unchanged"
+            try fields.encode(paths, forKey: .paths)
         case .error(let error):
             type = "error"
             try error.encode(to: encoder)

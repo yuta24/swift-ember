@@ -73,11 +73,18 @@ swift-ember start --json --project App.xcodeproj --scheme App --configuration De
 3. Exit 0 with `outcome: "reloaded"` means the runtime acknowledged the
    image. Check that `event.declarations` names the edited declaration, and
    read `verified` and `oneShot` before deciding how to check behavior.
+   Exit 0 with `outcome: "unchanged"` means the reverted files match the
+   connected app's baseline. Check `event.paths` for the files that resolved
+   a reported failure. See [logs](references/logs.md#taken-back).
 4. Exit 2 or 3 is a rejection. `event.stage`, `event.subject`, and
    `event.reason` say what was refused, and `event.recovery` what to do.
    `rebuild` means rebuild and relaunch the Debug app, then start a fresh
    watcher. If the project opted in to `rebuildCommand`, `wait` reports the
-   rebuild's result instead. See [reloadability](references/reloadability.md).
+   rebuild's result instead. A partial revert can retry the rest of the
+   failed save. If `event.reason` says `another failed save is still pending`
+   (exit 3, `editAndRetry`), fix or revert the files it names in the other
+   module and save them. See
+   [reloadability](references/reloadability.md).
 5. Check the affected behavior after the acknowledgement. If available, use
    the device-relay skill with `relay screenshot --scale 1` and
    `relay source --format compact` on the same destination. Otherwise, for

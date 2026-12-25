@@ -28,6 +28,7 @@ seconds (`--timeout <seconds>` changes this). It prints one object:
 | --- | --- | --- |
 | 0 | `reloaded` | The runtime loaded the patch. Read `event` as described under Applied. |
 | 0 | `rebuilt` | An opted-in automatic rebuild relaunched the app with the edit built in. |
+| 0 | `unchanged` | A save put a failed or refused file back to the content the app already runs. See Taken back. |
 | 2 | `rebuild_required`, `rebuild_failed` | The edit needs a build. See Rejected. |
 | 3 | `error`, `session_uncertain` | The patch was refused or the process can no longer be described. See Rejected. |
 | 4 | `timed_out` | No outcome yet. Run `wait` again with the returned `cursor`. |
@@ -47,6 +48,52 @@ misses a result written before the call, so do not use it after saving.
 A timeout can also mean there was no effective body change, the file is not
 watched, or the runtime disconnected. Look for a `disconnected` event in
 `events`, and read the last lines of the text log.
+
+## Taken back
+
+When you undo a failed edit, `unchanged` (exit 0) means the reverted files
+match the connected app's baseline and the watcher has no deferred sources.
+The event lists the files in `paths`. The text log prints one line.
+
+`unchanged  A.swift; the app is already running this content`
+
+A later save of the same content stays silent. Reverting one module of a
+failed save retries the rest of that save. Expect `reloaded` or a failure.
+
+If the watcher says a file is outside the selected targets, put each pending
+edit in the affected target back to the running app's content and save it.
+Each revert repeats the refusal. The next ordinary edit can reload once
+all those edits match. Editing a pending change without undoing it keeps
+the target waiting. An edit to another module in the same save as a revert
+can start waiting too; undo it the same way.
+
+A file linked through another failed save can appear in the refusal.
+An existing file can require configuration. A new file can request a
+rebuild and start the project's `rebuildCommand` if configured.
+
+If another module has its own failed save, undoing this edit can return
+`another failed save is still pending` (`error`, exit 3, `editAndRetry`).
+Fix or revert the files named in `event.reason`, then save them.
+
+A disconnected app gives a load error. `session_uncertain` repeats until
+a fresh process connects. After a manual rebuild, restart the watcher. Even
+without a source manifest, a changed binary UUID invalidates a revert. The
+watcher cannot verify edits between the build and startup without that manifest.
+
+On a physical device, quitting the app can leave its last status on disk.
+Until a new process updates it, the watcher can return `unchanged` even
+while the app is closed.
+
+`wait` can time out (4) if an unused addition remains or deleting a new
+file alone clears the refusal. After relaunch, suppose Source1 failed and
+Source2 still needs to be reapplied. Reverting Source1 while Source2 is
+pending can silently clear Source1's report. If Source2 had no failure
+report, reverting it last can also time out even when both files now match
+the build.
+
+An unused addition included in a failed target can itself answer
+`unchanged` when you undo it last. Older `wait` clients skip `unchanged`
+and time out if no other result follows.
 
 ## App relaunched
 

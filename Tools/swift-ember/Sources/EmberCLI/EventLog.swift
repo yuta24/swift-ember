@@ -96,6 +96,10 @@ public enum Wait {
     public enum Outcome: String, Sendable {
         case reloaded
         case rebuilt
+        /// A reported failure or rejection was taken back: the file is the
+        /// running app's content again and nothing is pending, so the app
+        /// already matches the sources.
+        case unchanged
         case rebuildRequired = "rebuild_required"
         case rebuildFailed = "rebuild_failed"
         case error
@@ -105,7 +109,7 @@ public enum Wait {
 
         public var exitCode: Int32 {
             switch self {
-            case .reloaded, .rebuilt: 0
+            case .reloaded, .rebuilt, .unchanged: 0
             case .rebuildRequired, .rebuildFailed: 2
             case .error, .sessionUncertain: 3
             case .timedOut: 4
@@ -134,6 +138,7 @@ public enum Wait {
     static func outcome(of event: EventLogReader.Event) -> Outcome? {
         switch event.type {
         case "reloaded": .reloaded
+        case "unchanged": .unchanged
         case "rebuild_completed": .rebuilt
         case "rebuild_required": (event.object["rebuilding"] as? Bool == true) ? nil : .rebuildRequired
         case "rebuild_failed": .rebuildFailed

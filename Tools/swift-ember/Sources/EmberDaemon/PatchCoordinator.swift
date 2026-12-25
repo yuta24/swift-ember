@@ -157,6 +157,12 @@ public actor PatchCoordinator {
     /// re-read from disk and folded into it, so no stored source snapshot can
     /// go stale and no declaration moves between competing pending stores.
     private var deferredTargets: [String: DeferredTarget] = [:]
+    /// Each reported file remembers its failed poll. Only a revert wakes
+    /// still-pending siblings across targets; ordinary retries stay local.
+    private var reportedUnresolved: [URL: Set<URL>] = [:]
+    /// Membership failures have no target of their own. Only a failed
+    /// poll's blockers can link them to a patchable source.
+    private var unresolvedSources: Set<URL> = []
     private var generation: UInt64 = 0
 
     /// `deliver` exists so the load path can be reached without a simulator.
@@ -172,6 +178,15 @@ public actor PatchCoordinator {
                 inventory: ModuleInventory? = nil,
                 buildUUIDs: [String]? = nil,
                 sourceResolver: ModuleResolver? = nil) {
+        self.init(context: context, server: server, workDirectory: workDirectory,
+                  deliver: deliver, inventory: inventory, buildUUIDs: buildUUIDs,
+                  sourceResolver: sourceResolver, deviceBridge: nil)
+    }
+
+    init(context: BuildContext, server: IPCServer, workDirectory: URL,
+         deliver: (@Sendable (URL) throws -> URL)? = nil,
+         inventory: ModuleInventory? = nil, buildUUIDs: [String]? = nil,
+         sourceResolver: ModuleResolver? = nil, deviceBridge: PhysicalDeviceBridge?) {
         self.context = context
         self.server = server
         self.compiler = PatchCompiler(context: context, workDirectory: workDirectory)
@@ -182,7 +197,7 @@ public actor PatchCoordinator {
             self.physicalDevice = nil
         } else {
             self.simulatorContainer = nil
-            self.physicalDevice = PhysicalDeviceBridge(context: context, workDirectory: workDirectory)
+            self.physicalDevice = deviceBridge ?? PhysicalDeviceBridge(context: context, workDirectory: workDirectory)
         }
         self.resolver = sourceResolver ?? ModuleResolver(
             context: context,
@@ -251,6 +266,8 @@ public actor PatchCoordinator {
         let preparation = primeBaselines(from: snapshot, buildUUIDs: buildUUIDs)
         memories = [:]
         deferredTargets = [:]
+        reportedUnresolved.removeAll()
+        unresolvedSources.removeAll()
         uncertain = nil
         uncertainProcess = nil
         lastRuntimeLog = nil
@@ -293,6 +310,8 @@ public actor PatchCoordinator {
         magicDefaultCallees.removeValue(forKey: url)
         memories.removeValue(forKey: url)
         unbuiltSources.remove(url)
+        unresolvedSources.remove(url)
+        reportedUnresolved.removeValue(forKey: url)
         for target in Array(deferredTargets.keys) {
             guard var deferred = deferredTargets[target] else { continue }
             deferred.urls.remove(url)
@@ -396,6 +415,9 @@ public actor PatchCoordinator {
 
     public enum Outcome: Sendable {
         case ignored
+        /// A reported edit now matches the connected process's baseline
+        /// and the watcher has no pending sources.
+        case unchanged(urls: [URL])
         case rejected(EmberError)
         case applied(generation: UInt64, declarations: [String], carried: [String],
                      /// Whether the runtime could count what the image registered.
@@ -545,9 +567,11 @@ public actor PatchCoordinator {
                 baselines.removeValue(forKey: url)
             }
             baselineIndexes.removeValue(forKey: url)
-            guard let source = try? String(contentsOf: url, encoding: .utf8),
-                  source != original.text,
-                  let resolution = try? resolver.resolve(url).get() else { continue }
+            guard let source = try? String(contentsOf: url, encoding: .utf8) else { continue }
+            // A connect can race a save already on disk. Keep its report
+            // until the poll observes that the new process matches it.
+            if source == original.text { continue }
+            guard let resolution = try? resolver.resolve(url).get() else { continue }
             deferredTargets[targetKey(resolution), default: DeferredTarget()].urls.insert(url)
             pending.append(url)
         }
@@ -718,6 +742,39 @@ public actor PatchCoordinator {
         resolution.module + "\u{0}" + (resolution.manifest?.standardizedFileURL.path ?? "")
     }
 
+    /// A target stops waiting on its blockers when its last edit is
+    /// back at the process baseline. Other targets keep their own blockers.
+    private func discardMatchingSources(_ noChangeURLs: Set<URL>, in affectedTargets: Set<String>) {
+        guard !noChangeURLs.isEmpty else { return }
+        for target in affectedTargets {
+            guard var deferred = deferredTargets[target] else { continue }
+            deferred.urls.subtract(noChangeURLs)
+            if deferred.urls.isEmpty {
+                deferredTargets.removeValue(forKey: target)
+            } else {
+                deferredTargets[target] = deferred
+            }
+        }
+
+        for url in noChangeURLs { reportedUnresolved.removeValue(forKey: url) }
+    }
+
+    /// Files already matching the process have no failed edit to undo.
+    private func markReportedUnresolved(
+        targets: some Sequence<String>, excluding matched: Set<URL> = []
+    ) {
+        var batch = Set(targets.flatMap { deferredTargets[$0]?.urls ?? [] })
+        batch.subtract(matched)
+        for url in batch {
+            // A failed single-target retry must not forget the original poll.
+            if let previous = reportedUnresolved[url], !previous.isSubset(of: batch) {
+                reportedUnresolved[url] = previous.union(batch)
+            } else {
+                reportedUnresolved[url] = batch
+            }
+        }
+    }
+
     /// Applies one complete file-watcher batch as one dynamic image.
     ///
     /// Classification and generation finish for every contributing file
@@ -726,11 +783,47 @@ public actor PatchCoordinator {
     /// no state in which the process represents only a successful prefix of a
     /// multi-file save.
     public func handle(changes input: [URL], added: Set<URL> = []) async -> Outcome {
+        switch await run(changes: input, added: added) {
+        case .settled(let outcome):
+            return outcome
+        case .owing(let outcome, let targets, let excluding):
+            // The one place a failed or refused poll is recorded: the
+            // still-deferred URLs of the targets it involved, minus the ones
+            // that already match the process. Splitting the pipeline's
+            // answer this way is what keeps the recording here -- an exit
+            // that owes a record cannot return without saying so, and a
+            // successful path cannot record by accident.
+            markReportedUnresolved(targets: targets, excluding: excluding)
+            return outcome
+        }
+    }
+
+    /// What one run of the pipeline ended in, and whether it still owes the
+    /// developer an answer about the poll's files.
+    private enum BatchOutcome: Sendable {
+        /// The run reported a failure, a refusal, or a session that can no
+        /// longer be described, and did not put the poll's files into the
+        /// process. `handle` records the still-deferred URLs of `targets`,
+        /// minus `excluding`, so a later save that puts exactly those files
+        /// back answers `unchanged`.
+        case owing(Outcome, targets: Set<String>, excluding: Set<URL>)
+        /// Nothing is owed: the run reloaded, answered `unchanged`, said
+        /// nothing, or reported a problem about the watcher rather than
+        /// about this poll's files.
+        case settled(Outcome)
+    }
+
+    /// The pipeline behind `handle`, driven to whichever end a poll finds.
+    private func run(changes input: [URL], added: Set<URL> = []) async -> BatchOutcome {
         let inputURLs = Set(input.map(\.standardizedFileURL))
             .sorted { $0.path < $1.path }
-        guard !inputURLs.isEmpty else { return .ignored }
+        guard !inputURLs.isEmpty else { return .settled(.ignored) }
         if let baselineBuildUUIDs, Set(buildUUIDs) != baselineBuildUUIDs {
-            return .rejected(buildChangedError())
+            // Owed to no file: the build itself changed rather than this
+            // poll's sources, every later save answers the same way until
+            // the watcher restarts, and a fresh watcher starts with no
+            // memory of this report.
+            return .owing(.rejected(buildChangedError()), targets: [], excluding: [])
         }
         // Before classifying, so a relaunch the coordinator has not heard of
         // yet is not compared against the previous process's baselines: a save
@@ -738,7 +831,7 @@ public actor PatchCoordinator {
         // A Simulator app's connect reaches the coordinator from a task of its
         // own and can lose that race; reading the session costs nothing. A
         // device process is read through `devicectl`, so it is checked only
-        // before a patch is built, and otherwise by the status heartbeat.
+        // before a patch or an unchanged answer, and by the heartbeat.
         if physicalDevice == nil, let hello = server.currentSession?.hello, provesCurrentBuild(hello) {
             processDidConnect(hello.processId)
         }
@@ -752,6 +845,7 @@ public actor PatchCoordinator {
         var unresolvedURLs: Set<URL> = []
         var requiresConfiguration = false
         for url in inputURLs {
+            unresolvedSources.remove(url)
             switch resolver.membership(of: url) {
             case .patchable(let resolution):
                 inputSet.insert(url)
@@ -772,9 +866,10 @@ public actor PatchCoordinator {
                     unresolved.append(failure.description)
                 }
                 unresolvedURLs.insert(url)
+                unresolvedSources.insert(url)
             }
         }
-        guard !inputSet.isEmpty else { return .ignored }
+        guard !inputSet.isEmpty else { return .settled(.ignored) }
 
         // A safe event for a blocker also wakes the target that was waiting on
         // it, even though that URL belongs to another compiler context.
@@ -783,14 +878,10 @@ public actor PatchCoordinator {
             where !deferred.blockers.isDisjoint(with: inputSet) {
             affectedTargets.insert(target)
         }
-        if !unresolved.isEmpty {
-            for target in affectedTargets {
-                deferredTargets[target]?.blockers.formUnion(unresolvedURLs)
-            }
-            return .rejected(EmberError(stage: .classify, subject: "source modules",
-                                         reason: unresolved.joined(separator: "\n"),
-                                         recovery: requiresConfiguration ? .configure : .rebuild))
-        }
+        // Declared before any exit, so every report below can exclude the
+        // files classification finds already matching the process.
+        var noChangeURLs: Set<URL> = []
+        var subject = "\(inputURLs.count) source files"
         let urls = Array(affectedTargets.flatMap {
             deferredTargets[$0]?.urls ?? []
         }).sorted { $0.path < $1.path }
@@ -799,7 +890,6 @@ public actor PatchCoordinator {
         let timeline = StageTimeline(generation: next)
         var currentIndexes: [URL: FileIndex] = [:]
         var currentChanges: [PreparedChange] = []
-        var noChangeURLs: Set<URL> = []
         var refusal: EmberError?
         var refusedURLs: Set<URL> = []
         var safelyObservedURLs: Set<URL> = []
@@ -876,6 +966,20 @@ public actor PatchCoordinator {
             }
         }
 
+        if !unresolved.isEmpty {
+            for target in affectedTargets {
+                deferredTargets[target]?.blockers.formUnion(unresolvedURLs)
+            }
+            // A partial revert must still report the membership failure.
+            // Retire matching edits here so a fully reverted target can
+            // reload on the next save without waiting on this source.
+            discardMatchingSources(noChangeURLs, in: affectedTargets)
+            return .owing(.rejected(EmberError(stage: .classify, subject: "source modules",
+                                                reason: unresolved.joined(separator: "\n"),
+                                                recovery: requiresConfiguration ? .configure : .rebuild)),
+                          targets: affectedTargets, excluding: noChangeURLs)
+        }
+
         var newlyUnblockedTargets: Set<String> = []
         for target in Array(deferredTargets.keys) {
             guard var deferred = deferredTargets[target] else { continue }
@@ -891,24 +995,74 @@ public actor PatchCoordinator {
             for target in affectedTargets {
                 deferredTargets[target]?.blockers.formUnion(refusedURLs)
             }
-            return .rejected(refusal)
+            return .owing(.rejected(refusal), targets: affectedTargets, excluding: noChangeURLs)
         }
 
-        // A reverted URL no longer differs from the process and therefore no
-        // longer belongs to any deferred unit.
-        for target in affectedTargets {
-            guard var deferred = deferredTargets[target] else { continue }
-            deferred.urls.subtract(noChangeURLs)
-            if deferred.urls.isEmpty {
-                deferredTargets.removeValue(forKey: target)
-            } else {
-                deferredTargets[target] = deferred
+        let reverted = noChangeURLs.filter { reportedUnresolved[$0] != nil }
+        if !reverted.isEmpty {
+            // Recheck membership before dropping the last URL of a
+            // blocked target. A source saved on its own has no such link
+            // and must never become a blocker just because we retried.
+            var retry: Set<URL> = []
+            for deferred in deferredTargets.values where !deferred.urls.isDisjoint(with: reverted) {
+                retry.formUnion(deferred.blockers.intersection(unresolvedSources))
             }
+            // Re-read still-pending siblings of the failed poll across modules.
+            for url in reverted {
+                retry.formUnion((reportedUnresolved[url] ?? []).filter { reportedUnresolved[$0] != nil })
+            }
+            retry.subtract(urls)
+            retry.subtract(inputURLs)
+            if !retry.isEmpty {
+                return .settled(await handle(changes: input + retry, added: added))
+            }
+
+            let allMatched = deferredTargets.values.allSatisfy { $0.urls.isSubset(of: noChangeURLs) }
+            if allMatched || uncertain != nil {
+                // A manifest-less watch also captured the binary's UUIDs
+                // when it took its source baselines. A manual build invalidates
+                // that comparison even when the replacement proves its build.
+                if let primedBuildUUIDs, Set(buildUUIDs) != primedBuildUUIDs {
+                    return .owing(.rejected(buildChangedError()), targets: [], excluding: [])
+                }
+                // Synchronous through the decision: no suspension can clear
+                // a report or switch baselines between the check and commit.
+                let epoch = processEpoch
+                let pid = currentBuildProcessID()
+                if let pid { processDidConnect(pid) }
+                if epoch != processEpoch {
+                    return .settled(await handle(changes: input, added: added))
+                }
+                if let uncertain {
+                    return .owing(.sessionUncertain(uncertain), targets: affectedTargets, excluding: noChangeURLs)
+                }
+                guard pid != nil else {
+                    let failure = Self.loadFailure(from: IPCServer.IPCError.notConnected, subject: subject)
+                    return .owing(.rejected(failure), targets: affectedTargets, excluding: noChangeURLs)
+                }
+            }
+        }
+
+        discardMatchingSources(noChangeURLs, in: affectedTargets)
+        if !reverted.isEmpty, deferredTargets.isEmpty {
+            return .settled(.unchanged(urls: reverted.sorted { $0.path < $1.path }))
         }
 
         var candidateTargets = directlyTouchedTargets.union(newlyUnblockedTargets)
         candidateTargets = Set(candidateTargets.filter { deferredTargets[$0] != nil })
-        guard !candidateTargets.isEmpty else { return .ignored }
+        guard !candidateTargets.isEmpty else {
+            // A separate failed poll must stay local to its own targets.
+            // Tell the caller what still needs a save instead of committing
+            // those unrelated edits or waiting indefinitely.
+            if !reverted.isEmpty, !reportedUnresolved.isEmpty {
+                let names = reportedUnresolved.keys.map(\.lastPathComponent).sorted().joined(separator: ", ")
+                return .owing(.rejected(EmberError(
+                    stage: .classify, subject: subject,
+                    reason: "another failed save is still pending. Edit and save: \(names)",
+                    recovery: .editAndRetry)), targets: [], excluding: [])
+            }
+            return .settled(.ignored)
+        }
 
         let unresolvedBlockers = candidateTargets.reduce(into: Set<URL>()) {
             blockers, target in
@@ -922,10 +1076,10 @@ public actor PatchCoordinator {
             }
             let names = unresolvedBlockers.map(\.lastPathComponent).sorted()
                 .joined(separator: ", ")
-            return .rejected(EmberError(
+            return .owing(.rejected(EmberError(
                 stage: .classify, subject: "\(urls.count) source files",
                 reason: "a deferred atomic reload is still waiting for a safe event from: \(names)",
-                recovery: .editAndRetry))
+                recovery: .editAndRetry)), targets: affectedTargets, excluding: noChangeURLs)
         }
 
         let currentByURL = Dictionary(
@@ -939,10 +1093,10 @@ public actor PatchCoordinator {
         // carried-only image would register no replacement and change nothing.
         let observable = effectiveChanges.filter(\.requiresImage)
             .sorted { $0.url.path < $1.url.path }
-        guard !observable.isEmpty else { return .ignored }
+        guard !observable.isEmpty else { return .settled(.ignored) }
 
         let selectedTargetKeys = Set(observable.map { targetKey($0.resolution) })
-        let subject = observable.count == 1
+        subject = observable.count == 1
             ? observable[0].url.lastPathComponent
             : "\(observable.count) source files"
         var preparedTargets: [PreparedTarget] = []
@@ -996,7 +1150,7 @@ public actor PatchCoordinator {
                                              .when(configuration: .debug))
                             ])
                         """
-                return .rejected(EmberError(
+                return .owing(.rejected(EmberError(
                     stage: .classify, subject: targetSubject,
                     reason: """
                         \(module) exports no dynamic replacement keys, so nothing in it \
@@ -1006,7 +1160,7 @@ public actor PatchCoordinator {
 
                         Patchable modules in this build: \(inventory.patchableModules.joined(separator: ", "))
                         """,
-                    recovery: .configure))
+                    recovery: .configure)), targets: affectedTargets, excluding: noChangeURLs)
             }
 
             let flags: [String]
@@ -1014,10 +1168,10 @@ public actor PatchCoordinator {
             case .flags(let targetFlags):
                 flags = targetFlags
             case .unknown(let reason):
-                return .rejected(EmberError(
+                return .owing(.rejected(EmberError(
                     stage: .classify, subject: targetSubject,
                     reason: "\(module)'s compiler settings are unavailable: \(reason)",
-                    recovery: .configure))
+                    recovery: .configure)), targets: affectedTargets, excluding: noChangeURLs)
             }
             preparedTargets.append(PreparedTarget(
                 key: selectedTarget, resolution: resolution, changes: prepared,
@@ -1041,14 +1195,14 @@ public actor PatchCoordinator {
             where contribution.plan.replacements.contains(where: \.requiresAnyViewBoundaryValidation) {
             if let conflict = emberBoundaryNameConflict(
                 excluding: contribution.url, updatedIndexes: effectiveIndexes) {
-                return .rejected(EmberError(
+                return .owing(.rejected(EmberError(
                     stage: .classify, subject: contribution.url.lastPathComponent,
                     reason: """
                         \(conflict.lastPathComponent) declares `emberable`, which is \
                         reserved while a SwiftUI body uses the ember boundary. A \
                         shadowing overload can remove `AnyView`; rename it and rebuild.
                         """,
-                    recovery: .rebuild))
+                    recovery: .rebuild)), targets: affectedTargets, excluding: noChangeURLs)
             }
         }
 
@@ -1075,7 +1229,7 @@ public actor PatchCoordinator {
             guard let call = MagicDefaultArguments.firstOffendingCall(in: fresh, callees: callees)
             else { continue }
             let argument = call.label.map { "`\($0):`" } ?? "its \(call.literal) argument"
-            return .rejected(EmberError(
+            return .owing(.rejected(EmberError(
                 stage: .classify, subject: contribution.url.lastPathComponent,
                 reason: """
                     \(call.caller) calls \(call.callee) without \(argument), whose default \
@@ -1084,7 +1238,7 @@ public actor PatchCoordinator {
                     patch's generated declaration or file instead of this one. Pass \
                     the argument explicitly and save again, or rebuild.
                     """,
-                recovery: .editAndRetry))
+                recovery: .editAndRetry)), targets: affectedTargets, excluding: noChangeURLs)
         }
 
         // After every source-only filter. A poisoned session should not hide a
@@ -1107,13 +1261,15 @@ public actor PatchCoordinator {
         if processEpoch != epochBeforeCheck {
             // This batch was classified against the previous process's
             // baselines. Classify it again against the build's, with the
-            // sources the relaunch left pending.
-            return await handle(changes: input, added: added)
+            // sources the relaunch left pending. The redo goes through
+            // `handle`, so it records its own report; this run owes nothing.
+            return .settled(await handle(changes: input, added: added))
         }
         if let uncertain {
             // URLs stay deferred. A later event after relaunch re-reads their
             // current contents instead of reviving a stored snapshot.
-            return .sessionUncertain(uncertain)
+            return .owing(.sessionUncertain(uncertain),
+                          targets: affectedTargets, excluding: noChangeURLs)
         }
 
         do {
@@ -1241,6 +1397,10 @@ public actor PatchCoordinator {
                     baselineIndexes[change.url] = change.index
                     memories[change.url, default: SessionMemory()].remember(change.plan)
                 }
+                // A reload resolves whatever failure was reported for these
+                // files; a later revert to the *new* content is a change from
+                // the baseline, not a return to it, so it reloads on its own.
+                for url in target.urls { reportedUnresolved.removeValue(forKey: url) }
                 if var deferred = deferredTargets[target.key] {
                     deferred.urls.subtract(target.urls)
                     if deferred.urls.isEmpty {
@@ -1250,21 +1410,22 @@ public actor PatchCoordinator {
                     }
                 }
             }
-            return .applied(generation: next,
-                            declarations: declarations.map(\.displayName),
-                            carried: carried.map(\.displayName),
-                            verified: verified,
-                            registered: counted.map { ($0, expected) },
-                            refreshed: refreshed,
-                            oneShot: Self.oneShotLifecycleMethods(among: declarations),
-                            timeline: timeline)
+            return .settled(.applied(generation: next,
+                                      declarations: declarations.map(\.displayName),
+                                      carried: carried.map(\.displayName),
+                                      verified: verified,
+                                      registered: counted.map { ($0, expected) },
+                                      refreshed: refreshed,
+                                      oneShot: Self.oneShotLifecycleMethods(among: declarations),
+                                      timeline: timeline))
         } catch let error as EmberError {
             // The target's URLs remain deferred. The next event re-reads every
             // one, so a failed compile or load cannot commit a stale snapshot.
-            return .rejected(error)
+            return .owing(.rejected(error), targets: affectedTargets, excluding: noChangeURLs)
         } catch {
-            return .rejected(EmberError(stage: .verify, subject: subject,
-                                         reason: "unattributed failure: \(error)", recovery: .rebuild))
+            return .owing(.rejected(EmberError(stage: .verify, subject: subject,
+                                               reason: "unattributed failure: \(error)", recovery: .rebuild)),
+                          targets: affectedTargets, excluding: noChangeURLs)
         }
     }
 

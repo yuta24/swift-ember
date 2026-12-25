@@ -83,6 +83,7 @@ private func wait(
     ("error", "", "error", 3),
     ("session_uncertain", "", "session_uncertain", 3),
     ("rebuild_completed", "", "rebuilt", 0),
+    ("unchanged", "", "unchanged", 0),
 ])
 func eachOutcomeHasItsOwnExitCode(type: String, extra: String, outcome: String, code expected: Int32) throws {
     let file = EventFile()
@@ -284,4 +285,44 @@ private final class Box<Value: Sendable>: @unchecked Sendable {
     #expect(check["name"] as? String == "Build context")
     #expect(check["status"] as? String == "fail")
     #expect(check["detail"] as? String == "xcodebuild failed")
+}
+
+/// Taking a failed edit back to the running app's content is a result: the
+/// event carries the files, `wait` ends on it, and exit 0 says the app
+/// already matches the sources.
+@Test func anUnchangedEventEndsTheWaitWithExitZeroAndItsFiles() throws {
+    let file = EventFile()
+    // The failure that was reported first: a deciding `error` a previous
+    // `wait` already consumed, leaving its cursor behind.
+    try file.event(1, "error", #","stage":"compile","recovery":"editAndRetry""#)
+    try file.event(2, "unchanged", #","paths":["/tmp/A.swift","/tmp/B.swift"]"#)
+    let (code, doc) = try wait(file, after: EventCursor(pid: 100, seq: 1))
+    #expect(code == 0)
+    #expect(doc["outcome"] as? String == "unchanged")
+    #expect((doc["event"] as? [String: Any])?["paths"] as? [String]
+            == ["/tmp/A.swift", "/tmp/B.swift"])
+    #expect((doc["events"] as? [[String: Any]])?.isEmpty == true)
+    #expect(doc["cursor"] as? String == "100:2")
+}
+
+/// The watcher writes the event like any other -- same shape as
+/// `process_restarted`'s file list -- and says one short line in the text
+/// display.
+@Test func anUnchangedEventReachesEveryChannelWithOneHumanLine() throws {
+    let lines = Captured()
+    let file = EventFile()
+    let output = WatchOutput(json: false, eventLog: WatchOutput.eventLog(appendingTo: file.url),
+                             writeLine: lines.append)
+    let paths = ["/tmp/Checkout.swift", "/tmp/Cart.swift"]
+    var human: [String] = []
+    output.report(.unchanged(paths: paths)) {
+        human.append(Watch.unchangedMessage(paths.map { URL(fileURLWithPath: $0) }))
+    }
+    output.finish()
+    #expect(human == ["unchanged  Checkout.swift, Cart.swift; the app is already running this content"])
+    var reader = EventLogReader(url: file.url)
+    let events = reader.next()
+    #expect(events.map(\.type) == ["unchanged", "stopped"])
+    #expect(events.map(\.seq) == [1, 2])
+    #expect(events.first?.object["paths"] as? [String] == paths)
 }
