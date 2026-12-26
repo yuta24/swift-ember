@@ -483,6 +483,12 @@ that names what is missing. For a missing header or a Clang diagnostic of
 pass a module map. Before that rule, a patch body containing the
 string `"'Wrong.h' file not found"` was classified as a missing header.
 
+When the app itself builds, such a failure is a gap in this tool rather than
+the developer's mistake: the patch did not get the effective build
+configuration that section 2.3 calls for. This is a known limitation. The
+settings the diagnostic suggests are a workaround, and the README asks
+developers who need them to report it.
+
 Not covered, and reported as a configuration problem when it matters:
 
 -   the product-headers VFS overlay (`-ivfsoverlay .../all-product-headers.yaml`,

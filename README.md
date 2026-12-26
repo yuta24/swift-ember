@@ -244,6 +244,10 @@ map, replace `-I<absolute include directory>` with `-fmodule-map-file=<absolute 
 Rebuild, restart the watcher and run
 `doctor` again. A header can itself import a module, so both settings may be needed.
 
+If the app builds but a patch cannot find a header or module, swift-ember has
+missed a setting that the build used. The settings above are a workaround.
+Please [report it](https://github.com/yuta24/swift-ember/issues) if you need them.
+
 [`examples/MixedApp`](examples/MixedApp/README.md) is the project this is
 checked against. To turn off regex literals in a Swift 5 target, set
 `SWIFT_ENABLE_BARE_SLASH_REGEX = NO` rather than an empty value, which looks
