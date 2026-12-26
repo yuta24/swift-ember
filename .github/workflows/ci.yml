@@ -43,15 +43,22 @@ jobs:
 
       # Images rotate what they ship. Choosing here, against the floor recorded
       # beside the measurements that justify it, keeps a red build meaningful:
-      # it means the code broke, not that a runner image moved.
-      # ci.sh selects the toolchain itself; this only reports what is on the
-      # image and derives the cache key. A failure here has to be a failure of
+      # it means the code broke, not that a runner image moved. The chosen
+      # Xcode is exported as DEVELOPER_DIR, so ci.sh builds with the same one
+      # the cache key was derived from. A failure here has to be a failure of
       # the step, which is why the assignment is separate from the echo:
       # `echo "X=$(cmd)"` succeeds even when cmd does not.
-      - name: Report the toolchains on this image
+      - name: Select the toolchain on this image
         run: |
           scripts/select-xcode.sh --list
-          developer_dir="$(scripts/select-xcode.sh)"
+          # Matches ci.sh: it selects with --with-simulator whenever it will
+          # run the simulator stages, which here means anything but a PR.
+          if [ "${GITHUB_EVENT_NAME}" = pull_request ]; then
+            developer_dir="$(scripts/select-xcode.sh)"
+          else
+            developer_dir="$(scripts/select-xcode.sh --with-simulator)"
+          fi
+          echo "DEVELOPER_DIR=$developer_dir" >> "$GITHUB_ENV"
           version="$(DEVELOPER_DIR=$developer_dir xcrun swiftc --version 2>/dev/null \
             | sed -n 's/.*Apple Swift version \([0-9][0-9.]*\).*/\1/p' | head -1)"
           test -n "$version" || { echo "could not read a Swift version"; exit 1; }
@@ -117,7 +124,7 @@ jobs:
       # its own, so a failure here reads as a toolchain problem.
       - name: Select Xcode
         run: |
-          developer_dir="$(scripts/select-xcode.sh)"
+          developer_dir="$(scripts/select-xcode.sh --with-simulator)"
           echo "DEVELOPER_DIR=$developer_dir" >> "$GITHUB_ENV"
           version="$(DEVELOPER_DIR=$developer_dir xcrun swiftc --version 2>/dev/null \
             | sed -n 's/.*Apple Swift version \([0-9][0-9.]*\).*/\1/p' | head -1)"
@@ -150,10 +157,11 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
-  # Separate because the matrix jobs always take the newest toolchain on their
-  # image, and some things only break on older ones -- a type-checker crash in
-  # this project's own runtime did, on every shipping Xcode at the time. This
-  # job is allowed to fail the build: a floor that cannot fail is not a floor.
+  # Separate because the matrix jobs take the newest toolchain on their image
+  # (off a pull request, the newest that can also boot a Simulator), and some
+  # things only break on older ones -- a type-checker crash in this project's
+  # own runtime did, on every shipping Xcode at the time. This job is allowed
+  # to fail the build: a floor that cannot fail is not a floor.
   oldest-supported:
     name: oldest available toolchain
     runs-on: macos-26

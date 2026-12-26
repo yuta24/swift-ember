@@ -6,6 +6,7 @@
 #   export DEVELOPER_DIR="$(scripts/select-xcode.sh)"
 #   scripts/select-xcode.sh --oldest      the floor rather than the newest
 #   scripts/select-xcode.sh --list
+#   scripts/select-xcode.sh --with-simulator   needs a usable iPhone Simulator
 #
 # CI images change what they ship without warning. Pinning a version in a
 # workflow file means the build breaks the day an image rotates, and hardcoding
@@ -21,11 +22,18 @@
 # ProductBuildVersion: after the capital, a beta has four digits starting with
 # 5 and then one lowercase letter (27C5020n), a release does not (17C52, 27B52,
 # 27A266a, 27A9275).
+#
+# --with-simulator exists because an Xcode can reach an image before its
+# Simulator runtime does, and an RC (build 27C47) is shaped like a release,
+# so it asks simctl what can actually boot rather than infer from versions.
 
 set -uo pipefail
 
 # Where the Xcodes live. Overridable so the tests can point at fake ones.
 APPLICATIONS=${EMBER_APPLICATIONS_DIR:-/Applications}
+
+# Where this script's neighbours live, for select-simulator-device.sh.
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
 # The oldest Swift the matrix in DESIGN.md section 20 has actually been run
 # against. Not 6.2: Xcode 26.0 and 26.1 ship 6.2.x and have never been measured,
@@ -113,14 +121,48 @@ pick() {
     printf '%s' "$best"
 }
 
+# The --with-simulator pick: the newest release whose SDK has an iPhone
+# Simulator to boot, tested with the parser boot_simulator uses, newest first.
+pick_with_simulator() {
+    local version dir sdk devices
+    while IFS='|' read -r version dir; do
+        at_least "$MINIMUM" "$version" || continue
+        is_beta "$dir" && continue
+        sdk="$(DEVELOPER_DIR="$dir" xcrun --sdk iphonesimulator \
+            --show-sdk-version 2>/dev/null)" || continue
+        devices="$(DEVELOPER_DIR="$dir" xcrun simctl list devices available \
+            2>/dev/null)" || continue
+        if [ -n "$(printf '%s\n' "$devices" \
+                | bash "$SCRIPT_DIR/select-simulator-device.sh" "$sdk")" ]; then
+            printf '%s' "$dir"
+            return 0
+        fi
+    done < <(printf '%s\n' "${candidates[@]}" | sort -V -r -t'|' -k1,1)
+    return 1
+}
+
 oldest=0
 if [ "${1:-}" = "--oldest" ]; then oldest=1; fi
+with_simulator=0
+if [ "${1:-}" = "--with-simulator" ]; then with_simulator=1; fi
 
 best="$(pick 1 "$oldest")"
 # Someone whose machine only has a beta gets an answer anyway: a beta is
 # better than no toolchain at all, and it is what this script did before it
 # learned to tell betas apart.
 [ -n "$best" ] || best="$(pick 0 "$oldest")"
+
+# --with-simulator keeps the plain selection when no release Xcode can boot a
+# phone and says why: boot_simulator's own failure names the missing runtime.
+if [ "$with_simulator" -eq 1 ]; then
+    simulator_best="$(pick_with_simulator)"
+    if [ -n "$simulator_best" ]; then
+        best="$simulator_best"
+    elif [ -n "$best" ]; then
+        echo "no release Xcode's SDK has a usable iPhone Simulator;" \
+             "falling back to the plain selection" >&2
+    fi
+fi
 
 if [ -z "$best" ]; then
     {

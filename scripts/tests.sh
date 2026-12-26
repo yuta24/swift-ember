@@ -57,13 +57,25 @@ expect "missing requested runtime" "" "$actual"
 # build fake ones: an app with Contents/Developer, the Swift version recorded
 # beside it, and a Contents/version.plist when the build number matters. A fake
 # xcrun first on PATH reports that recorded version for whatever DEVELOPER_DIR
-# it is handed, so nothing here touches a real toolchain.
+# it is handed, so nothing here touches a real toolchain. It answers
+# --show-sdk-version and simctl the same way, from files set_simulators records,
+# and logs every simctl call so a test can tell when none should have happened.
 SELECT_XCODE="$ROOT/scripts/select-xcode.sh"
 fake_root="$(mktemp -d)" || exit 1
 trap 'rm -rf "$fake_root"' EXIT
 mkdir -p "$fake_root/bin"
+export SIMCTL_LOG="$fake_root/simctl-calls"
 cat > "$fake_root/bin/xcrun" <<'XCRUN'
 #!/bin/bash
+if [ "$1" = simctl ]; then
+    echo call >> "${SIMCTL_LOG:-/dev/null}"
+    cat "$DEVELOPER_DIR/devices" 2>/dev/null || exit 1
+    exit 0
+fi
+if [ "$*" = "--sdk iphonesimulator --show-sdk-version" ]; then
+    cat "$DEVELOPER_DIR/sdk-version" 2>/dev/null || exit 1
+    exit 0
+fi
 version="$(cat "$DEVELOPER_DIR/swift-version" 2>/dev/null)"
 [ -n "$version" ] || exit 1
 echo "Apple Swift version $version (swiftlang-6.4.2.1.1 clang-2100.0.24.11)"
@@ -91,6 +103,13 @@ make_app() {
 </plist>
 PLIST
     fi
+}
+
+# set_simulators <developer-dir> <sdk-version> -- devices read from stdin.
+# What the fake xcrun answers for --show-sdk-version and simctl.
+set_simulators() {
+    printf '%s\n' "$2" > "$1/sdk-version"
+    cat > "$1/devices"
 }
 
 # run_selector <arg>... -- runs the real script against the fixtures above
@@ -165,8 +184,109 @@ make_app "$apps" Xcode_27.3_beta 6.4.2 27C5020n
 expect "an Xcode without version.plist is not a beta" \
     "$apps/Xcode_27.2.app/Contents/Developer" "$(run_selector)"
 
+# --with-simulator: the xcode-27 image also shipped the 27.3 RC (build 27C47)
+# with no iOS 27.3 runtime, and an RC's build number is shaped like a
+# release's, so the selector asks simctl what can actually boot rather than
+# inferring it from versions.
+apps="$fake_root/rc-without-runtime"
+make_app "$apps" Xcode_27.2 6.4.2 27B52
+set_simulators "$apps/Xcode_27.2.app/Contents/Developer" 27.2 <<'DEVICES'
+== Devices ==
+-- iOS 27.2 --
+    iPhone 17 Pro (2A3A5E1C-D455-42F9-9DC1-B1FDD94BA59A) (Shutdown)
+DEVICES
+make_app "$apps" Xcode_27.3 6.4.3 27C47
+set_simulators "$apps/Xcode_27.3.app/Contents/Developer" 27.3 <<'DEVICES'
+== Devices ==
+-- iOS 27.2 --
+    iPhone 17 Pro (2A3A5E1C-D455-42F9-9DC1-B1FDD94BA59A) (Shutdown)
+DEVICES
+expect "the RC without its runtime still wins the plain selection" \
+    "$apps/Xcode_27.3.app/Contents/Developer" "$(run_selector)"
+rm -f "$SIMCTL_LOG"
+run_selector > /dev/null
+expect "no simctl call without --with-simulator" \
+    "no" "$([ -e "$SIMCTL_LOG" ] && echo yes || echo no)"
+expect "--with-simulator skips the RC without a runtime" \
+    "$apps/Xcode_27.2.app/Contents/Developer" "$(run_selector --with-simulator)"
+expect "simctl was asked under --with-simulator" \
+    "yes" "$([ -e "$SIMCTL_LOG" ] && echo yes || echo no)"
+
+# Once the image gains the missing runtime, the RC is simply the newest.
+set_simulators "$apps/Xcode_27.3.app/Contents/Developer" 27.3 <<'DEVICES'
+== Devices ==
+-- iOS 27.2 --
+    iPhone 17 Pro (2A3A5E1C-D455-42F9-9DC1-B1FDD94BA59A) (Shutdown)
+-- iOS 27.3 --
+    iPhone 17 Pro (2A3A5E1C-D455-42F9-9DC1-B1FDD94BA59A) (Shutdown)
+DEVICES
+expect "--with-simulator takes the RC once its runtime is there" \
+    "$apps/Xcode_27.3.app/Contents/Developer" "$(run_selector --with-simulator)"
+
+# An iPad alone is not a phone this SDK can boot, so the RC is still skipped.
+set_simulators "$apps/Xcode_27.3.app/Contents/Developer" 27.3 <<'DEVICES'
+== Devices ==
+-- iOS 27.3 --
+    iPad Pro (BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB) (Shutdown)
+DEVICES
+expect "an iPad alone does not make the cut" \
+    "$apps/Xcode_27.2.app/Contents/Developer" "$(run_selector --with-simulator)"
+
+# Nothing left that can boot: the plain selection stands, with the reason on
+# stderr, and the exit code leaves the verdict to the caller.
+set_simulators "$apps/Xcode_27.2.app/Contents/Developer" 27.2 <<'DEVICES'
+== Devices ==
+-- iOS 27.3 --
+    iPad Pro (BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB) (Shutdown)
+DEVICES
+stderr_file="$fake_root/selector-stderr"
+rm -f "$stderr_file"
+actual="$(EMBER_APPLICATIONS_DIR="$apps" PATH="$fake_root/bin:$PATH" \
+    bash "$SELECT_XCODE" --with-simulator 2>"$stderr_file")"
+status=$?
+expect "fallback keeps the plain selection" \
+    "$apps/Xcode_27.3.app/Contents/Developer" "$actual"
+expect "fallback still succeeds" "0" "$status"
+expect "fallback explains once, on stderr" "1" "$(sed -n '$=' "$stderr_file")"
+
+# The beta filter applies to --with-simulator too: a newer beta that has its
+# own runtime must not win over an older release.
+apps="$fake_root/beta-with-runtime"
+make_app "$apps" Xcode_27.2 6.4.2 27B52
+set_simulators "$apps/Xcode_27.2.app/Contents/Developer" 27.2 <<'DEVICES'
+== Devices ==
+-- iOS 27.2 --
+    iPhone 17 Pro (2A3A5E1C-D455-42F9-9DC1-B1FDD94BA59A) (Shutdown)
+DEVICES
+make_app "$apps" Xcode_27.3_beta 6.5.0 27C5020n
+set_simulators "$apps/Xcode_27.3_beta.app/Contents/Developer" 27.3 <<'DEVICES'
+== Devices ==
+-- iOS 27.3 --
+    iPhone 17 Pro (2A3A5E1C-D455-42F9-9DC1-B1FDD94BA59A) (Shutdown)
+DEVICES
+expect "--with-simulator skips a beta that has the runtime" \
+    "$apps/Xcode_27.2.app/Contents/Developer" "$(run_selector --with-simulator)"
+
+# The floor applies too: an Xcode below it, with a phone to boot, loses to a
+# qualifying one without any.
+apps="$fake_root/floor-beats-simulator"
+make_app "$apps" Xcode_26.0 6.2.0 26A300
+set_simulators "$apps/Xcode_26.0.app/Contents/Developer" 26.0 <<'DEVICES'
+== Devices ==
+-- iOS 26.0 --
+    iPhone 17 Pro (2A3A5E1C-D455-42F9-9DC1-B1FDD94BA59A) (Shutdown)
+DEVICES
+make_app "$apps" Xcode_26.2 6.2.3 26C52
+set_simulators "$apps/Xcode_26.2.app/Contents/Developer" 26.2 <<'DEVICES'
+== Devices ==
+-- iOS 26.2 --
+    iPad Pro (BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB) (Shutdown)
+DEVICES
+expect "--with-simulator keeps the floor over a bootable phone" \
+    "$apps/Xcode_26.2.app/Contents/Developer" "$(run_selector --with-simulator)"
+
 if [ "$failures" -ne 0 ]; then
     echo "$failures script test(s) failed" >&2
     exit 1
 fi
-echo "14 script tests passed"
+echo "25 script tests passed"
