@@ -429,6 +429,11 @@ public enum Watch {
             switch outcome {
                 case .ignored:
                     continue
+                case .unchanged(let paths, let pending):
+                    output.report(.unchanged(paths: paths, pending: pending)) {
+                        let suffix = pending.isEmpty ? "" : "  pending: \(pending.joined(separator: ", "))"
+                        print("nothing to apply in saved files: \(paths.joined(separator: ", "))\(suffix)")
+                    }
                 case .rejected(let error):
                     output.report(.rejection(error, rebuilding: willRebuild(error))) {
                         print("")

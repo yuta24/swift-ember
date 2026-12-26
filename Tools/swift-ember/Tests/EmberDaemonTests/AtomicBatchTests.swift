@@ -56,7 +56,7 @@ private final class PoisonThenLoadSequence: @unchecked Sendable {
 }
 
 private func atomicHarness(
-    sources: [String], deliveryFailures: Int = 0
+    sources: [String], deliveryFailures: Int = 0, failFirstCompile: Bool = false
 ) async throws -> AtomicHarness {
     let root = FileManager.default.temporaryDirectory
         .appendingPathComponent("ember-atomic-batch-\(UUID().uuidString)")
@@ -70,10 +70,23 @@ private func atomicHarness(
     try Data().write(to: image)
     let deliveries = DeliverySequence(image: image, failures: deliveryFailures)
 
+    let compiler = root.appendingPathComponent("compiler.sh")
+    if failFirstCompile {
+        try """
+            #!/bin/sh
+            if [ ! -f "$0.failed" ]; then
+                touch "$0.failed"
+                echo "injected compile failure" >&2
+                exit 1
+            fi
+            exit 0
+            """.write(to: compiler, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: compiler.path)
+    }
     let server = try IPCServer()
     let port = try await server.start()
     let context = BuildContext(
-        moduleName: "Fixture", swiftCompilerPath: "/usr/bin/true",
+        moduleName: "Fixture", swiftCompilerPath: failFirstCompile ? compiler.path : "/usr/bin/true",
         swiftCompilerVersion: "test", targetTriple: "arm64-apple-macosx26.0",
         sdkPath: "/", sdkName: "macosx",
         appBinaryPath: root.appendingPathComponent("app").path,
@@ -104,6 +117,63 @@ private func atomicHarness(
     }
     return AtomicHarness(coordinator: coordinator, runtime: runtime, server: server,
                          root: root, subjects: subjects)
+}
+
+@Test func revertingACompileFailureThenSavingAValidEdit() async throws {
+    let baseline = "func value() -> Int { 1 }"
+    let h = try await atomicHarness(sources: [baseline], failFirstCompile: true)
+    defer { h.stop() }
+    let file = h.subjects[0]
+    try "func value() -> Int { missing }".write(to: file, atomically: true, encoding: .utf8)
+    guard case .rejected(let error) = await h.coordinator.handle(change: file) else {
+        Issue.record("expected a compile failure")
+        return
+    }
+    #expect(error.stage == .compile)
+    try baseline.write(to: file, atomically: true, encoding: .utf8)
+    if case .unchanged(let paths, let pending) = await h.coordinator.handle(change: file) {
+        #expect(paths == [file.path])
+        #expect(pending.isEmpty)
+    } else {
+        Issue.record("expected unchanged after reverting a compile failure")
+    }
+    try "func value() -> Int { 2 }".write(to: file, atomically: true, encoding: .utf8)
+    guard case .applied(let generation, _, _, _, _, _, _, _) = await h.coordinator.handle(change: file) else {
+        Issue.record("the next edit did not reload")
+        return
+    }
+    #expect(generation == 1)
+}
+
+@Test func revertingAClassificationRefusalLeavesNothingToApply() async throws {
+    let baseline = "struct S { func value() -> Int { 1 } }"
+    let h = try await atomicHarness(sources: [baseline])
+    defer { h.stop() }
+    let file = h.subjects[0]
+    try "struct S { var stored = 1; func value() -> Int { 2 } }"
+        .write(to: file, atomically: true, encoding: .utf8)
+    guard case .rejected(let error) = await h.coordinator.handle(change: file) else {
+        Issue.record("expected a classification refusal")
+        return
+    }
+    #expect(error.stage == .classify)
+    try baseline.write(to: file, atomically: true, encoding: .utf8)
+    guard case .unchanged = await h.coordinator.handle(change: file) else {
+        Issue.record("expected unchanged after reverting a refused edit")
+        return
+    }
+}
+
+@Test func aCommentOnlySaveHasNothingToApply() async throws {
+    let baseline = "func value() -> Int { 1 }"
+    let h = try await atomicHarness(sources: [baseline])
+    defer { h.stop() }
+    try (baseline + "\n// comment").write(to: h.subjects[0], atomically: true, encoding: .utf8)
+    guard case .unchanged = await h.coordinator.handle(change: h.subjects[0]) else {
+        Issue.record("expected unchanged for a comment")
+        return
+    }
+    #expect(loadRequests(h.runtime).isEmpty)
 }
 
 @Test func aFailedMultiFileTransactionRetainsUnsavedSiblingsForRetry() async throws {
@@ -320,7 +390,7 @@ private func atomicHarness(
 
     // A target is one conservative retry unit. The successful retry commits
     // every deferred file, so touching an already-applied member is a no-op.
-    guard case .ignored = await harness.coordinator.handle(change: harness.subjects[0]) else {
+    guard case .unchanged = await harness.coordinator.handle(change: harness.subjects[0]) else {
         Issue.record("the successful target retry left an applied file deferred")
         return
     }
@@ -367,7 +437,7 @@ private func atomicHarness(
     #expect(generation == 1)
     #expect(declarations == ["first()", "second()", "third()", "fourth()"])
 
-    guard case .ignored = await harness.coordinator.handle(change: harness.subjects[0]) else {
+    guard case .unchanged = await harness.coordinator.handle(change: harness.subjects[0]) else {
         Issue.record("the merged retry did not commit every deferred file")
         return
     }
@@ -652,7 +722,7 @@ private func loadRequests(_ runtime: FakeRuntime) -> [LoadPatchRequest] {
 
     try baselines[1].write(to: harness.subjects[1], atomically: true, encoding: .utf8)
     try baselines[2].write(to: harness.subjects[2], atomically: true, encoding: .utf8)
-    guard case .ignored = await harness.coordinator.handle(
+    guard case .unchanged = await harness.coordinator.handle(
         changes: [harness.subjects[1], harness.subjects[2]]) else {
         Issue.record("the observed reverts should clear the deferred target")
         return
@@ -1070,10 +1140,8 @@ func aLocalPackageClientBodyEditIsRefusedBeforePatchBuild(attribute: String) asy
     #expect(generatedSources.contains { $0.contains("pending-a-second") })
 }
 
-@Test func aCrossModuleBatchProducesOneImageBeforeAnyLoadIsAttempted() async throws {
-    let root = FileManager.default.temporaryDirectory
-        .appendingPathComponent("ember-atomic-modules-\(UUID().uuidString)")
-    defer { try? FileManager.default.removeItem(at: root) }
+private func twoModuleFixture(root: URL, server: IPCServer, delivery: DeliveryProbe) async throws
+    -> (PatchCoordinator, BuildContext, [URL]) {
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
     try """
         // swift-tools-version: 6.0
@@ -1089,8 +1157,6 @@ func aLocalPackageClientBodyEditIsRefusedBeforePatchBuild(attribute: String) asy
             .write(to: url, atomically: true, encoding: .utf8)
         return url
     }
-    let server = try IPCServer()
-    defer { server.stop() }
     let context = BuildContext(
         moduleName: "App", swiftCompilerPath: "/usr/bin/true",
         swiftCompilerVersion: "test", targetTriple: "arm64-apple-macosx26.0",
@@ -1099,7 +1165,6 @@ func aLocalPackageClientBodyEditIsRefusedBeforePatchBuild(attribute: String) asy
         moduleSearchPaths: [root.path], extraCompilerFlags: [],
         sourceRoots: sources.map { $0.deletingLastPathComponent().path },
         bundleIdentifier: "dev.swift-ember.atomic-module-tests")
-    let delivery = DeliveryProbe()
     let coordinator = PatchCoordinator(
         context: context, server: server,
         workDirectory: root.appendingPathComponent("patches"),
@@ -1107,6 +1172,74 @@ func aLocalPackageClientBodyEditIsRefusedBeforePatchBuild(attribute: String) asy
         inventory: ModuleInventory(keys: ["FeatureA": 1, "FeatureB": 1]))
     try await coordinator.primeBaselines(
         from: sources.map { $0.deletingLastPathComponent() })
+    return (coordinator, context, sources)
+}
+
+@Test(arguments: [false, true])
+func aCommentWithAnUnusedAdditionInAnotherModule(uncertain: Bool) async throws {
+    let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent("ember-pending-modules-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let server = try IPCServer()
+    defer { server.stop() }
+    let delivery = DeliveryProbe()
+    let (coordinator, context, sources) = try await twoModuleFixture(root: root, server: server, delivery: delivery)
+    let baseline = try String(contentsOf: sources[0], encoding: .utf8)
+    let other = try String(contentsOf: sources[1], encoding: .utf8)
+    try (other + "\nfunc helper() -> Int { 1 }").write(to: sources[1], atomically: true, encoding: .utf8)
+    guard case .ignored = await coordinator.handle(change: sources[1]) else {
+        Issue.record("the unused function should stay pending")
+        return
+    }
+
+    let runtime = FakeRuntime(port: try await server.start())
+    defer { runtime.disconnect() }
+    if uncertain {
+        #expect(await runtime.connect())
+        try runtime.send(type: "hello", payload: Hello(
+            token: server.token, buildIdentity: context.identity, moduleName: "App", processId: 1,
+            loadedGenerations: [], buildMatchesProcess: true))
+        try await eventually { server.currentSession != nil }
+        runtime.responder = { envelope in
+            guard envelope.type == "loadPatch" else { return nil }
+            let result = LoadPatchResult.failed(stage: .register, message: "uncertain load")
+            return ("loadResult", try! JSONEncoder().encode(result))
+        }
+        try #"func value() -> String { "new" }"#.write(to: sources[0], atomically: true, encoding: .utf8)
+        guard case .rejected(let error) = await coordinator.handle(change: sources[0]) else {
+            Issue.record("expected a failed registration")
+            return
+        }
+        #expect(error.stage == .register)
+    }
+
+    try (baseline + "\n// comment").write(to: sources[0], atomically: true, encoding: .utf8)
+    let outcome = await coordinator.handle(change: sources[0])
+    if uncertain {
+        guard case .sessionUncertain(let cause) = outcome else {
+            Issue.record("the pending addition hid the uncertain session")
+            return
+        }
+        #expect(cause.stage == .register)
+    } else {
+        guard case .unchanged(let paths, let pending) = outcome else {
+            Issue.record("expected unchanged with the unused addition pending")
+            return
+        }
+        #expect(paths == [sources[0].path])
+        #expect(pending == [sources[1].path])
+        #expect(delivery.count == 0)
+    }
+}
+
+@Test func aCrossModuleBatchProducesOneImageBeforeAnyLoadIsAttempted() async throws {
+    let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent("ember-atomic-modules-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let server = try IPCServer()
+    defer { server.stop() }
+    let delivery = DeliveryProbe()
+    let (coordinator, _, sources) = try await twoModuleFixture(root: root, server: server, delivery: delivery)
     for source in sources {
         let current = try String(contentsOf: source, encoding: .utf8)
             .replacingOccurrences(of: "old-", with: "new-")
@@ -1201,4 +1334,19 @@ func aLocalPackageClientBodyEditIsRefusedBeforePatchBuild(attribute: String) asy
     #expect(error.stage == .compile)
     #expect(error.reason.contains("intentional second-module failure"))
     #expect(delivery.count == 0)
+
+    try #"func value() -> String { "old-FeatureA" }"#.write(to: sources[0], atomically: true, encoding: .utf8)
+    guard case .unchanged(let paths, let pending) = await coordinator.handle(change: sources[0]) else {
+        Issue.record("expected the other module's pending source")
+        return
+    }
+    #expect(paths == [sources[0].path])
+    #expect(pending == [sources[1].path])
+    #expect(delivery.count == 0)
+    try #"func value() -> String { "old-FeatureB" }"#.write(to: sources[1], atomically: true, encoding: .utf8)
+    guard case .unchanged(_, let remaining) = await coordinator.handle(change: sources[1]) else {
+        Issue.record("expected unchanged after reverting both modules")
+        return
+    }
+    #expect(remaining.isEmpty)
 }

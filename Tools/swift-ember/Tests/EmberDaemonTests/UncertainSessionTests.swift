@@ -173,6 +173,12 @@ private func edit(_ url: URL, to body: String) throws {
         return
     }
     #expect(error.stage == .register)
+    try edit(h.subject, to: #""old""#)
+    guard case .sessionUncertain(let cause) = await h.coordinator.handle(change: h.subject) else {
+        Issue.record("reverting hid the uncertain session")
+        return
+    }
+    #expect(cause.reason == error.reason)
     #expect(await h.coordinator.isUncertain, "a failure the runtime cannot vouch for leaves the process undescribable")
 }
 
@@ -381,7 +387,7 @@ func aProcessThatReplacesTheSessionMidLoadIsNotRefused(coordinatorHeardOfIt: Boo
     let redialled = try await connectRuntime(to: h, processId: 1)
     #expect(await h.coordinator.takeProcessRestart() == nil)
     try edit(h.subject, to: #""new""#)
-    guard case .ignored = await h.coordinator.handle(change: h.subject) else {
+    guard case .unchanged = await h.coordinator.handle(change: h.subject) else {
         Issue.record("a reconnect of the same process is not a relaunch")
         return
     }
@@ -550,7 +556,7 @@ func aNewProcessBeforeAnyPatchSaysNothing(coordinatorHeardOfIt: Bool) async thro
     await h.coordinator.resetAfterRebuild(to: rebuilt)
     let second = try await connectRuntime(to: h, processId: 2)
     #expect(await h.coordinator.takeProcessRestart() == nil, "the rebuilt process already has the change")
-    guard case .ignored = await h.coordinator.handle(change: h.subject) else {
+    guard case .unchanged = await h.coordinator.handle(change: h.subject) else {
         Issue.record("the rebuilt text was sent again")
         return
     }
