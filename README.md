@@ -230,8 +230,24 @@ headers that are visible only through Xcode's framework-headers VFS overlay,
 local packages added to a workspace but not to the project, and the settings
 of a framework target when the watcher is started from the Scheme's Build
 post-action (its patches are refused rather than compiled with the app's
-settings). When a header or module map is not found, `watch` reports it as a
-configuration problem rather than a source error; please report it.
+settings).
+
+After a Debug build, run `swift-ember doctor` before editing. **Patch imports**
+checks each watched patchable module with its patch compiler flags. If a
+bridging header cannot find a header, add its search root to
+`HEADER_SEARCH_PATHS`. For `module 'X' not found`, add
+`-Xcc -fmodule-map-file=<path/to/X.modulemap>` to `OTHER_SWIFT_FLAGS`.
+Keep `$(inherited)` in both settings. For a local package, put
+`.unsafeFlags(["-Xcc", "-I<absolute include directory>"], .when(configuration: .debug))`
+in the Swift target's `swiftSettings` in `Package.swift` instead. For a module
+map, replace `-I<absolute include directory>` with `-fmodule-map-file=<absolute map path>`.
+Rebuild, restart the watcher and run
+`doctor` again. A header can itself import a module, so both settings may be needed.
+
+If the app builds but a patch cannot find a header or module, swift-ember has
+missed a setting that the build used. The settings above are a workaround.
+Please [report it](https://github.com/yuta24/swift-ember/issues) if you need them.
+
 [`examples/MixedApp`](examples/MixedApp/README.md) is the project this is
 checked against. To turn off regex literals in a Swift 5 target, set
 `SWIFT_ENABLE_BARE_SLASH_REGEX = NO` rather than an empty value, which looks

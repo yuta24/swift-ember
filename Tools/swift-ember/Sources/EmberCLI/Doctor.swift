@@ -132,6 +132,22 @@ public enum Doctor {
                 report.note("without it a patch cannot reach a `private` declaration, and")
                 report.note("most bodies in most types touch private state.")
             }
+
+            let directory = manifestCacheDirectory.appendingPathComponent("doctor-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let compiler = PatchCompiler(context: context, workDirectory: directory)
+            var resolver = ModuleResolver(context: context, cacheDirectory: manifestCacheDirectory)
+            var failures: [String] = []
+            var skipped: [String] = []
+            for module in inspected {
+                guard let resolution = ownership.resolutions[module] else { continue }
+                switch compiler.checkImport(resolution, resolver: &resolver) {
+                case .passed: break
+                case .unchecked(let reason): skipped.append("\(module) not checked (\(reason))")
+                case .failed(let reason): failures.append("\(module)\n\(reason)")
+                }
+            }
+            if !report.patchImports(inspected, failures: failures, skipped: skipped) { ok = false }
         }
 
         let sourcesExist = context.sourceRoots.allSatisfy { FileManager.default.fileExists(atPath: $0) }
@@ -204,17 +220,17 @@ public enum Doctor {
     /// linked package, including modules no watched file can ever belong to.
     static func watchedModules(
         context: BuildContext, cacheDirectory: URL
-    ) -> (modules: [String], failures: [String]) {
+    ) -> (modules: [String], failures: [String], resolutions: [String: ModuleResolver.Resolution]) {
         var resolver = ModuleResolver(context: context, cacheDirectory: cacheDirectory)
         let sourceFilter = SourcePathFilter(excluding: context.unwatchedSourcePaths.map {
             URL(fileURLWithPath: $0)
         })
-        var modules = Set<String>()
+        var resolutions: [String: ModuleResolver.Resolution] = [:]
         var failures = Set<String>()
 
         func inspect(_ file: URL) {
             switch resolver.membership(of: file) {
-            case .patchable(let resolution): modules.insert(resolution.module)
+            case .patchable(let resolution): resolutions[resolution.module] = resolution
             case .test: break
             case .unresolved(let error): failures.insert(error.description)
             }
@@ -243,7 +259,7 @@ public enum Doctor {
                 inspect(file)
             }
         }
-        return (modules.sorted(), failures.sorted())
+        return (resolutions.keys.sorted(), failures.sorted(), resolutions)
     }
 
     /// Whether `module` was built for private imports, asked by compiling the
@@ -310,6 +326,19 @@ final class DoctorReport {
         }
         print(name.padding(toLength: 22, withPad: " ", startingAt: 0)
               + mark.padding(toLength: 6, withPad: " ", startingAt: 0) + detail)
+    }
+
+    func patchImports(_ modules: [String], failures: [String], skipped: [String]) -> Bool {
+        if !failures.isEmpty {
+            check("Patch imports", .fail, failures.joined(separator: "\n"))
+        } else if !skipped.isEmpty || modules.isEmpty {
+            check("Patch imports", skipped.isEmpty ? .info : .warn,
+                  "checked \(modules.count - skipped.count) of \(modules.count) watched patchable modules")
+        } else {
+            check("Patch imports", .ok, modules.joined(separator: ", "))
+        }
+        for line in skipped { note(line) }
+        return failures.isEmpty
     }
 
     /// An indented line under the last check, and part of it in JSON.

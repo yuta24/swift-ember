@@ -463,12 +463,41 @@ public struct PatchCompiler: Sendable {
         return arguments
     }
 
-    private func frontendArguments(sources: [URL], object: URL, name: String,
+    private func frontendArguments(sources: [URL], object: URL?, name: String,
                                    flags: [String]) -> [String] {
         let wholeModule = sources.count > 1 ? ["-whole-module-optimization"] : []
-        return common + wholeModule + ["-parse-as-library", "-c", "-o", object.path,
-                                       "-module-name", name]
+        let action = object.map { ["-c", "-o", $0.path] } ?? ["-typecheck"]
+        return common + wholeModule + ["-parse-as-library"] + action + ["-module-name", name]
             + Self.resolvingHeaderMaps(flags) + sources.map(\.path)
+    }
+
+    package enum ImportCheck {
+        case passed
+        case unchecked(String)
+        case failed(String)
+    }
+
+    package func checkImport(_ resolution: ModuleResolver.Resolution, resolver: inout ModuleResolver) -> ImportCheck {
+        let module = resolution.module
+        switch resolver.compilerSettings(for: resolution) {
+        case .unknown(let reason):
+            return .unchecked(reason)
+        case .flags(let flags):
+            do {
+                try FileManager.default.createDirectory(at: workDirectory, withIntermediateDirectories: true)
+                let source = workDirectory.appendingPathComponent("Probe.swift")
+                try "@testable import \(module)\n".write(to: source, atomically: true, encoding: .utf8)
+                // A self-import would succeed with only a warning.
+                let name = module == "EmberImportCheck" ? "EmberImportCheck_" : "EmberImportCheck"
+                try compile(frontendArguments(sources: [source], object: nil, name: name, flags: flags),
+                            module: module, subject: module)
+                return .passed
+            } catch let error as EmberError {
+                return .failed(error.reason)
+            } catch {
+                return .failed(String(describing: error))
+            }
+        }
     }
 
     private func linkArguments(objects: [URL], image: URL, name: String) -> [String] {
@@ -531,20 +560,33 @@ public struct PatchCompiler: Sendable {
     static func explainSetup(_ output: String, searched: [String: ModuleMapSearch] = [:]) -> String? {
         let messages = errorMessages(in: output)
         let header = messages.lazy.compactMap(missingHeader(inMessage:)).first
-        let bridgingHeader = messages.contains { $0.hasPrefix("failed to import bridging header") }
-        if header != nil || bridgingHeader {
-            let what = if let header {
-                "the C header '\(header)'"
-            } else {
-                "the module's bridging header"
-            }
-            return [
-                "The patch imports this module, and the compiler could not read \(what) with the settings swift-ember passed on. Editing the source will not fix this.",
-                "",
-                "swift-ember passes HEADER_SEARCH_PATHS, USER_HEADER_SEARCH_PATHS, GCC_PREPROCESSOR_DEFINITIONS and the target's header maps from the Debug configuration. If the header is found only some other way -- another target's headers, a framework's headers through Xcode's VFS overlay, or a package's include directory -- swift-ember does not know about it yet.",
-                "",
-                "Please report this at \(issueURL) with the error above and the directory the missing header lives in.",
-            ].joined(separator: "\n")
+        let restart = "Rebuild the app, run swift-ember doctor again and restart the watcher."
+        if let header {
+            return """
+            For '\(header)', add the search root to the target's Debug HEADER_SEARCH_PATHS.
+            For example, if the file is at $(SRCROOT)/Vendor/include/\(header), use
+            HEADER_SEARCH_PATHS = $(inherited) $(SRCROOT)/Vendor/include
+            For <Foo/Bar.h> in Foo.framework, add the directory containing Foo.framework to FRAMEWORK_SEARCH_PATHS instead.
+            For a local package, add .unsafeFlags(["-Xcc", "-I<absolute include directory>"], .when(configuration: .debug)) to the Swift target's swiftSettings in Package.swift instead.
+            \(restart)
+            If the import still fails, report it at \(issueURL) with the header directory.
+            """
+        }
+        for message in messages where message.hasPrefix("module '") && message.hasSuffix("' not found") {
+            let module = message.dropFirst("module '".count).dropLast("' not found".count)
+            guard !module.isEmpty, !module.contains("'") else { continue }
+            return """
+            For module '\(module)', add the path to its module map to the target's Debug flags. For example,
+            OTHER_SWIFT_FLAGS = $(inherited) -Xcc -fmodule-map-file=<path/to/\(module).modulemap>
+            For a local package, add .unsafeFlags(["-Xcc", "-fmodule-map-file=<absolute map path>"], .when(configuration: .debug)) to the Swift target's swiftSettings in Package.swift instead.
+            \(restart)
+            """
+        }
+        if messages.contains(where: { $0.hasPrefix("failed to import bridging header") }) {
+            return """
+            Check the bridging header's imports, header search paths and preprocessor definitions in Debug.
+            \(restart)
+            """
         }
 
         let modules = missingRequiredModules(in: output)
@@ -576,25 +618,23 @@ public struct PatchCompiler: Sendable {
     /// error` forms. A quoted source line (`3 | ...`) and the indented
     /// markers under it are skipped even when their text looks like one.
     static func errorMessages(in output: String) -> [String] {
-        var messages: [String] = []
-        for rawLine in output.split(separator: "\n", omittingEmptySubsequences: true) {
-            let line = rawLine.hasSuffix("\r") ? rawLine.dropLast() : rawLine
-            guard let first = line.first, !first.isWhitespace, first != "|" else { continue }
-            if line.range(of: #"^\d+\s*\|"#, options: .regularExpression) != nil { continue }
-            for marker in ["error: ", "fatal error: "] where line.hasPrefix(marker) {
-                messages.append(String(line.dropFirst(marker.count)))
-            }
-            for marker in [": error: ", ": fatal error: "] {
-                guard let range = line.range(of: marker) else { continue }
-                // The location before it ends in a line or column number.
-                let location = line[..<range.lowerBound]
-                guard let last = location.split(separator: ":").last,
-                      !last.isEmpty, last.allSatisfy(\.isNumber) else { continue }
-                messages.append(String(line[range.upperBound...]))
-                break
-            }
+        output.split(whereSeparator: \.isNewline).compactMap { errorMessage($0) }
+    }
+
+    private static func errorMessage(_ line: Substring, includingNotes: Bool = false) -> String? {
+        guard let first = line.first, !first.isWhitespace, first != "|" else { return nil }
+        if first.isNumber, line.range(of: #"^\d+\s*\|"#, options: .regularExpression) != nil { return nil }
+        for marker in ["error: ", "fatal error: "] where line.hasPrefix(marker) {
+            return String(line.dropFirst(marker.count))
         }
-        return messages
+        let markers = includingNotes ? [": error: ", ": fatal error: ", ": note: "] : [": error: ", ": fatal error: "]
+        for marker in markers {
+            guard let range = line.range(of: marker) else { continue }
+            let location = line[..<range.lowerBound]
+            guard let last = location.split(separator: ":").last, last.allSatisfy(\.isNumber) else { continue }
+            return String(line[range.upperBound...])
+        }
+        return nil
     }
 
     /// The name in clang's "'Name.h' file not found", read from error lines.
@@ -609,8 +649,19 @@ public struct PatchCompiler: Sendable {
     }
 
     private func trim(_ output: String) -> String {
-        let lines = output.split(separator: "\n").filter { !$0.hasPrefix("clang: warning") }
-        return lines.prefix(12).joined(separator: "\n")
+        let lines = output.split(whereSeparator: \.isNewline).filter { !$0.hasPrefix("clang: warning") }
+        let start = lines.firstIndex { Self.errorMessage($0, includingNotes: true) != nil } ?? lines.startIndex
+        var errors: [Substring] = []
+        var context: [Substring] = []
+        for line in lines[start...] {
+            if Self.errorMessage(line) != nil {
+                errors.append(line)
+                if errors.count == 12 { break }
+            } else if context.count < 12 {
+                context.append(line)
+            }
+        }
+        return (errors + context).prefix(12).joined(separator: "\n")
     }
 }
 
