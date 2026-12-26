@@ -25,11 +25,10 @@ private func connectedRuntime(to server: IPCServer,
         buildIdentity: identity, moduleName: "Test", processId: 1, loadedGenerations: [], buildMatchesProcess: true))
 
     // The handshake is what makes the server willing to send anything.
-    for _ in 0..<100 {
-        if server.currentSession != nil { return runtime }
-        try await Task.sleep(for: .milliseconds(20))
+    try await eventually { server.currentSession?.hello.buildIdentity == identity }
+    if server.currentSession?.hello.buildIdentity != identity {
+        Issue.record("the server never registered the hello")
     }
-    Issue.record("the server never registered the hello")
     return runtime
 }
 
@@ -138,7 +137,8 @@ private func connectedRuntime(to server: IPCServer,
             timeout: .seconds(120))
     }
 
-    try await Task.sleep(for: .milliseconds(200))
+    try await eventually { runtime.envelopes().contains { $0.type == "loadPatch" } }
+    try #require(runtime.envelopes().contains { $0.type == "loadPatch" })
     let start = Date()
     runtime.disconnect()
 
@@ -180,11 +180,10 @@ private func connectedRuntime(to server: IPCServer,
     }
     runtime.sendRaw(batch)
 
-    for _ in 0..<100 {
-        if let session = server.currentSession, session.hello.processId == 2 { return }
-        try await Task.sleep(for: .milliseconds(20))
+    try await eventually { server.currentSession?.hello.processId == 2 }
+    if server.currentSession?.hello.processId != 2 {
+        Issue.record("the last of three batched messages never arrived; session was \(String(describing: server.currentSession?.hello.processId))")
     }
-    Issue.record("the last of three batched messages never arrived; session was \(String(describing: server.currentSession?.hello.processId))")
 }
 
 @Test func aMessageSplitAcrossWritesIsReassembled() async throws {
@@ -203,11 +202,10 @@ private func connectedRuntime(to server: IPCServer,
     #expect(server.currentSession == nil, "half a message must not register")
     runtime.sendRaw(line.suffix(from: cut))
 
-    for _ in 0..<100 {
-        if server.currentSession?.hello.processId == 77 { return }
-        try await Task.sleep(for: .milliseconds(20))
+    try await eventually { server.currentSession?.hello.processId == 77 }
+    if server.currentSession?.hello.processId != 77 {
+        Issue.record("the reassembled message never arrived")
     }
-    Issue.record("the reassembled message never arrived")
 }
 
 @Test func aVersionMismatchIsReportedRatherThanMisread() async throws {
@@ -226,17 +224,12 @@ private func connectedRuntime(to server: IPCServer,
     envelope.protocolVersion = EmberProtocol.version + 1
     runtime.sendRaw(try envelope.encodedLine())
 
-    for _ in 0..<100 {
-        if reported.all.contains(where: {
-            guard case .connectionRefused(let message) = $0 else { return false }
-            return message.contains("protocol version")
-        }) {
-            #expect(server.currentSession == nil, "a mismatched peer must not be treated as connected")
-            return
-        }
-        try await Task.sleep(for: .milliseconds(20))
+    try await eventually { reported.hasRefusal(containing: "protocol version") }
+    guard reported.hasRefusal(containing: "protocol version") else {
+        Issue.record("no diagnostic for the version mismatch; saw \(reported.all)")
+        return
     }
-    Issue.record("no diagnostic for the version mismatch; saw \(reported.all)")
+    #expect(server.currentSession == nil, "a mismatched peer must not be treated as connected")
 }
 
 @Test func anUnreadablePayloadIsReportedRatherThanIgnored() async throws {
@@ -251,14 +244,10 @@ private func connectedRuntime(to server: IPCServer,
     // A well-formed envelope whose payload is not a Hello.
     runtime.sendRaw(try Envelope(type: "hello", rawPayload: Data("{}".utf8)).encodedLine())
 
-    for _ in 0..<100 {
-        if reported.all.contains(where: {
-            guard case .connectionRefused(let message) = $0 else { return false }
-            return message.contains("hello")
-        }) { return }
-        try await Task.sleep(for: .milliseconds(20))
+    try await eventually { reported.hasRefusal(containing: "hello") }
+    if !reported.hasRefusal(containing: "hello") {
+        Issue.record("a payload that could not be decoded was dropped silently; saw \(reported.all)")
     }
-    Issue.record("a payload that could not be decoded was dropped silently; saw \(reported.all)")
 }
 
 private final class Reported: @unchecked Sendable {
@@ -266,6 +255,13 @@ private final class Reported: @unchecked Sendable {
     private var diagnostics: [IPCServer.Diagnostic] = []
     func append(_ diagnostic: IPCServer.Diagnostic) { lock.withLock { diagnostics.append(diagnostic) } }
     var all: [IPCServer.Diagnostic] { lock.withLock { diagnostics } }
+
+    func hasRefusal(containing text: String) -> Bool {
+        all.contains {
+            guard case .connectionRefused(let message) = $0 else { return false }
+            return message.contains(text)
+        }
+    }
 }
 
 // MARK: - Teardown races and framing
@@ -320,11 +316,10 @@ private final class Reported: @unchecked Sendable {
         processId: 99, loadedGenerations: [], buildMatchesProcess: true)).encodedLine())
     runtime.sendRaw(payload)
 
-    for _ in 0..<100 {
-        if server.currentSession?.hello.processId == 99 { return }
-        try await Task.sleep(for: .milliseconds(20))
+    try await eventually { server.currentSession?.hello.processId == 99 }
+    if server.currentSession?.hello.processId != 99 {
+        Issue.record("the message behind the blank line never arrived")
     }
-    Issue.record("the message behind the blank line never arrived")
 }
 
 @Test func startingAnAlreadyStoppedServerFailsRatherThanHangs() async throws {
@@ -367,8 +362,7 @@ private final class Reported: @unchecked Sendable {
         token: "not-the-session-token", buildIdentity: "id", moduleName: "M",
         processId: 1, loadedGenerations: [], buildMatchesProcess: true))
 
-    // Give the daemon a moment to read it and refuse.
-    try await Task.sleep(for: .milliseconds(300))
+    try #require(await impostor.waitForDisconnect(timeout: .seconds(30)), "the server never refused the impostor")
     #expect(server.currentSession == nil)
 
     // And with nothing connected, a request never leaves the daemon -- the one
@@ -403,8 +397,8 @@ private final class Reported: @unchecked Sendable {
     try app.send(type: "hello", payload: Hello(
         token: server.token, buildIdentity: "id", moduleName: "M",
         processId: 1, loadedGenerations: [], buildMatchesProcess: true))
-    try await Task.sleep(for: .milliseconds(300))
-    #expect(server.currentSession != nil)
+    try await eventually { server.currentSession != nil }
+    try #require(server.currentSession != nil)
 
     let intruder = FakeRuntime(port: port)
     #expect(await intruder.connect())
@@ -425,14 +419,15 @@ private final class Reported: @unchecked Sendable {
     try app.send(type: "hello", payload: Hello(
         token: server.token, buildIdentity: "id", moduleName: "M",
         processId: 1, loadedGenerations: [], buildMatchesProcess: true))
-    try await Task.sleep(for: .milliseconds(300))
+    try await eventually { server.currentSession != nil }
+    try #require(server.currentSession != nil)
 
     let impostor = FakeRuntime(port: port)
     #expect(await impostor.connect())
     try impostor.send(type: "hello", payload: Hello(
         token: "wrong", buildIdentity: "id", moduleName: "M",
         processId: 2, loadedGenerations: [], buildMatchesProcess: true))
-    try await Task.sleep(for: .milliseconds(400))
+    try #require(await impostor.waitForDisconnect(timeout: .seconds(30)), "the server never refused the impostor")
 
     #expect(server.currentSession?.hello.processId == 1, "an impostor took the session")
 }
@@ -457,7 +452,8 @@ private final class Reported: @unchecked Sendable {
     try app.send(type: "hello", payload: Hello(
         token: server.token, buildIdentity: "id", moduleName: "M",
         processId: 1, loadedGenerations: [], buildMatchesProcess: true))
-    try await Task.sleep(for: .milliseconds(300))
+    try await eventually { server.currentSession != nil }
+    try #require(server.currentSession != nil)
 
     let flood = FakeRuntime(port: port)
     #expect(await flood.connect())
@@ -492,7 +488,8 @@ private final class Reported: @unchecked Sendable {
     try app.send(type: "hello", payload: Hello(
         token: server.token, buildIdentity: "id", moduleName: "M",
         processId: 1, loadedGenerations: [], buildMatchesProcess: true))
-    try await Task.sleep(for: .milliseconds(300))
+    try await eventually { server.currentSession != nil }
+    try #require(server.currentSession != nil)
 
     // Answers with a stale protocol version, by hand: FakeRuntime's own `send`
     // always stamps the current one.
@@ -545,7 +542,21 @@ private final class Reported: @unchecked Sendable {
     var line = Data(#"{"protocolVersion":4,"type":"hello","requestId":"x","payload":"#.utf8)
     line.append(Data("\"\(hello.base64EncodedString())\"}\n".utf8))
     app.sendRaw(line)
-    try await Task.sleep(for: .milliseconds(300))
+
+    // onEvent fires before the server remembers the mismatch. A one-way
+    // send observes that state synchronously, without a request timeout.
+    func mismatchRecorded() -> Bool {
+        do {
+            try server.send(type: "runtimeLog", payload: RuntimeLogMessage(level: .info, message: "not delivered"))
+            return false
+        } catch IPCServer.IPCError.versionMismatch(4) {
+            return true
+        } catch {
+            return false
+        }
+    }
+    try await eventually { mismatchRecorded() }
+    try #require(mismatchRecorded(), "the server never recorded the protocol mismatch")
 
     #expect(server.currentSession == nil, "a runtime this daemon cannot read must not hold the session")
 
@@ -600,6 +611,8 @@ private final class Reported: @unchecked Sendable {
 /// daemon says about the session until it has proved it came from the app.
 @Test func aStrayMessageAtAnOldVersionCannotSpeakForALiveSession() async throws {
     let server = try IPCServer()
+    let reported = Reported()
+    server.onEvent = { reported.append($0) }
     let port = try await server.start()
     defer { server.stop() }
 
@@ -623,7 +636,8 @@ private final class Reported: @unchecked Sendable {
     var line = Data(#"{"protocolVersion":4,"type":"hello","requestId":"y","payload":"#.utf8)
     line.append(Data("\"\(hello.base64EncodedString())\"}\n".utf8))
     stray.sendRaw(line)
-    try await Task.sleep(for: .milliseconds(300))
+    try await eventually { reported.hasRefusal(containing: "protocol version") }
+    try #require(reported.hasRefusal(containing: "protocol version"))
 
     #expect(server.currentSession != nil, "the stray peer must not take the session")
 
