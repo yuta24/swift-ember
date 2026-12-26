@@ -2,7 +2,7 @@
 
 Read save results with `swift-ember wait`, not the log. The background watcher
 writes every event as JSON to `.ember/logs/<session>.events.ndjson`. `wait`
-reads that file and prints one JSON object per save. The text log at the `log`
+reads that file and prints one JSON object per call. The text log at the `log`
 path from `start` still holds startup progress, connections, and the full
 human-readable blocks.
 
@@ -26,6 +26,7 @@ seconds (`--timeout <seconds>` changes this). It prints one object:
 
 | Exit | `outcome` | Meaning |
 | --- | --- | --- |
+| 0 | `unchanged` | The saved files in `event.paths` have nothing to apply. |
 | 0 | `reloaded` | The runtime loaded the patch. Read `event` as described under Applied. |
 | 0 | `rebuilt` | An opted-in automatic rebuild relaunched the app with the edit built in. |
 | 2 | `rebuild_required`, `rebuild_failed` | The edit needs a build. See Rejected. |
@@ -44,9 +45,15 @@ its first event, so the cursor stays valid. A failed source scan appears in
 Without `--after`, `wait` starts from the latest event when it runs. That
 misses a result written before the call, so do not use it after saving.
 
-A timeout can also mean there was no effective body change, the file is not
-watched, or the runtime disconnected. Look for a `disconnected` event in
-`events`, and read the last lines of the text log.
+For `unchanged`, the watcher compares the saved files with its last applied
+sources without checking whether the app is running. `event.pending` lists
+unapplied sources in other modules after a failure or an unused addition.
+Each module retries its sources on its next save. If `event.at` predates
+your save, wait again with the returned cursor.
+
+A comment-only save can time out when the same module has an unused addition
+pending. Other causes include skipped writes, unwatched files and test-only
+saves. Rewriting identical text can trigger an event when file metadata changes.
 
 ## App relaunched
 

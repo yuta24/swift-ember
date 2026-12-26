@@ -396,6 +396,8 @@ public actor PatchCoordinator {
 
     public enum Outcome: Sendable {
         case ignored
+        /// The saved sources have nothing to apply.
+        case unchanged(paths: [String], pending: [String])
         case rejected(EmberError)
         case applied(generation: UInt64, declarations: [String], carried: [String],
                      /// Whether the runtime could count what the image registered.
@@ -908,7 +910,11 @@ public actor PatchCoordinator {
 
         var candidateTargets = directlyTouchedTargets.union(newlyUnblockedTargets)
         candidateTargets = Set(candidateTargets.filter { deferredTargets[$0] != nil })
-        guard !candidateTargets.isEmpty else { return .ignored }
+        guard !candidateTargets.isEmpty else {
+            if let uncertain { return .sessionUncertain(uncertain) }
+            let pending = deferredTargets.values.flatMap(\.urls).map(\.path).sorted()
+            return .unchanged(paths: inputSet.map(\.path).sorted(), pending: pending)
+        }
 
         let unresolvedBlockers = candidateTargets.reduce(into: Set<URL>()) {
             blockers, target in

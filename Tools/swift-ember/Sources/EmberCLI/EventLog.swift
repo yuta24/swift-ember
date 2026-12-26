@@ -94,6 +94,7 @@ struct EventLogReader {
 /// which kind of outcome it was.
 public enum Wait {
     public enum Outcome: String, Sendable {
+        case unchanged
         case reloaded
         case rebuilt
         case rebuildRequired = "rebuild_required"
@@ -105,7 +106,7 @@ public enum Wait {
 
         public var exitCode: Int32 {
             switch self {
-            case .reloaded, .rebuilt: 0
+            case .unchanged, .reloaded, .rebuilt: 0
             case .rebuildRequired, .rebuildFailed: 2
             case .error, .sessionUncertain: 3
             case .timedOut: 4
@@ -133,6 +134,7 @@ public enum Wait {
     /// watcher it replaces -- whether anything is still running decides that.
     static func outcome(of event: EventLogReader.Event) -> Outcome? {
         switch event.type {
+        case "unchanged": .unchanged
         case "reloaded": .reloaded
         case "rebuild_completed": .rebuilt
         case "rebuild_required": (event.object["rebuilding"] as? Bool == true) ? nil : .rebuildRequired

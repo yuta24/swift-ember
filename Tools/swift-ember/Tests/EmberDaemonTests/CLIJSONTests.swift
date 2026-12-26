@@ -50,6 +50,7 @@ private func reloadReport(_ timeline: StageTimeline, withDetails: Bool = false) 
         (.processRestarted(ProcessRestart(processId: 22, previousProcessId: 19,
                                           pending: [URL(fileURLWithPath: "/Sources/App.swift")]),
                            message: "relaunched  pid 22 (was pid 19)"), "process_restarted"),
+        (.unchanged(paths: ["/Sources/App.swift"], pending: ["/Feature/Other.swift"]), "unchanged"),
         (.reloaded(reloadReport(StageTimeline(generation: 1))), "reloaded"),
         (.rejection(rebuild), "rebuild_required"),
         (.rejection(failure), "error"),
@@ -68,14 +69,16 @@ private func reloadReport(_ timeline: StageTimeline, withDetails: Bool = false) 
     let documents = try emitted.map(object)
     #expect(emitted.allSatisfy { $0.last == 10 && !$0.dropLast().contains(10) && !$0.contains(13) })
     #expect(documents.compactMap { $0["type"] as? String } == events.map { $0.1 } + ["stopped"])
-    #expect(documents.compactMap { $0["seq"] as? Int } == Array(1...14))
+    #expect(documents.compactMap { $0["seq"] as? Int } == Array(1...15))
     #expect(documents.allSatisfy { $0["v"] as? Int == 1 })
     let timestamp = ISO8601DateFormatter()
-    #expect(documents.compactMap { $0["at"] as? String }.filter { timestamp.date(from: $0) != nil }.count == 14)
+    #expect(documents.compactMap { $0["at"] as? String }.filter { timestamp.date(from: $0) != nil }.count == 15)
 
     let byType = Dictionary(uniqueKeysWithValues: documents.compactMap { doc in
         (doc["type"] as? String).map { ($0, doc) }
     })
+    #expect(byType["unchanged"]?["paths"] as? [String] == ["/Sources/App.swift"])
+    #expect(byType["unchanged"]?["pending"] as? [String] == ["/Feature/Other.swift"])
     #expect(byType["started"]?["sourceRoots"] as? [String] == ["/Sources"])
     #expect(byType["started"]?["buildOutputPaths"] as? [String] == ["/Build"])
     #expect(byType["started"]?["port"] as? Int == 51237)
@@ -100,6 +103,14 @@ private func reloadReport(_ timeline: StageTimeline, withDetails: Bool = false) 
     #expect(byType["rebuild_started"]?["directory"] as? String == "/Project")
     #expect(byType["rebuild_completed"]?["processId"] as? Int == 21)
     #expect(byType["rebuild_failed"]?["message"] as? String == "command exited with status 1")
+}
+
+@Test func unchangedAlwaysIncludesAnArrayOfPendingSources() throws {
+    let lines = JSONLines()
+    let output = WatchOutput(json: true, writeLine: lines.append)
+    output.report(.unchanged(paths: ["/Sources/App.swift"], pending: []))
+    let event = try object(#require(lines.read().first))
+    #expect(event["pending"] as? [String] == [])
 }
 
 @Test func simultaneousWatchCallbacksWriteInSequenceOrder() throws {

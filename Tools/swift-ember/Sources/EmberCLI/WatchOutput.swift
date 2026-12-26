@@ -158,6 +158,7 @@ enum WatchEvent {
     /// A different process of the watched build connected after patches had
     /// been applied to the one before it. Not an outcome of a save.
     case processRestarted(ProcessRestart, message: String)
+    case unchanged(paths: [String], pending: [String])
     case reloaded(ReloadReport)
     /// `rebuilding` says the watcher is about to run its rebuild command for
     /// this rejection, so `rebuild_completed` or `rebuild_failed` follows.
@@ -188,7 +189,7 @@ private struct WatchLine: Encodable {
         case v, type, seq, at
         case sourceRoots, buildOutputPaths, port, simulator, device
         case processId, bundleIdentifier, message, directory, rebuilding, watcher
-        case previousProcessId, paths
+        case previousProcessId, paths, pending
     }
 
     func encode(to encoder: any Encoder) throws {
@@ -222,6 +223,10 @@ private struct WatchLine: Encodable {
             try fields.encode(restart.previousProcessId, forKey: .previousProcessId)
             try fields.encode(restart.pending.map(\.path), forKey: .paths)
             try fields.encode(message, forKey: .message)
+        case .unchanged(let paths, let pending):
+            type = "unchanged"
+            try fields.encode(paths, forKey: .paths)
+            try fields.encode(pending, forKey: .pending)
         case .reloaded(let report):
             type = "reloaded"
             try report.encode(to: encoder)
