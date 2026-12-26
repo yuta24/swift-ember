@@ -285,9 +285,12 @@ def main():
     os.environ.setdefault("CLANG_MODULE_CACHE_PATH", str(cache / "module-cache"))
     os.environ.setdefault("SWIFTPM_MODULECACHE_OVERRIDE", str(cache / "module-cache"))
     if not os.environ.get("DEVELOPER_DIR"):
-        os.environ["DEVELOPER_DIR"] = run((ROOT / "scripts/select-xcode.sh",),
+        # --with-simulator: this job boots one, so the SDK must have a phone.
+        # The last line is the path: run() folds stderr into stdout, and a
+        # fallback prints the selector's warning above the path it returns.
+        os.environ["DEVELOPER_DIR"] = run((ROOT / "scripts/select-xcode.sh", "--with-simulator"),
                                             # Probes every installed Xcode.
-                                            timeout=300).strip()
+                                            timeout=300).strip().splitlines()[-1]
     with tempfile.TemporaryDirectory(prefix="project-", dir=cache) as directory:
         smoke(Path(directory), cache, logs)
 

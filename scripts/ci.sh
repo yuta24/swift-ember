@@ -89,9 +89,19 @@ esac
 if [ -n "$ONLY" ]; then RUN_STAGES="$ONLY"; fi
 
 # Pick the toolchain here rather than in the workflow, so that a local run and
-# a CI run are the same run. An explicit DEVELOPER_DIR still wins.
+# a CI run are the same run. An explicit DEVELOPER_DIR still wins. A simulator
+# stage needs an Xcode whose SDK can boot an iPhone, which the newest may not.
 if [ -z "${DEVELOPER_DIR:-}" ]; then
-    DEVELOPER_DIR="$("$ROOT/scripts/select-xcode.sh")" || exit 1
+    selector=""
+    if [ "$SKIP_SIMULATOR" -eq 0 ]; then
+        for stage in $SIMULATOR_STAGES; do
+            case " $RUN_STAGES " in
+                *" $stage "*) selector="--with-simulator"; break ;;
+            esac
+        done
+    fi
+    # $selector is empty or one fixed word, so it needs no quoting.
+    DEVELOPER_DIR="$("$ROOT/scripts/select-xcode.sh" $selector)" || exit 1
     export DEVELOPER_DIR
 fi
 
