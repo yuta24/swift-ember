@@ -104,6 +104,16 @@ calls for a fresh app process. If the build changed, restart the watcher as well
 `wait for source writes to finish and retry the command.` calls for waiting
 until the source tree is stable.
 
+For a `[COMPILE]` import failure, run `swift-ember doctor` against the same
+Debug build and source roots. **Patch imports** shows the module and compiler
+error. For a missing header, add its search root to `HEADER_SEARCH_PATHS`.
+For `module 'X' not found`, add `-Xcc -fmodule-map-file=<path/to/X.modulemap>`
+to `OTHER_SWIFT_FLAGS`. For a local package, use the Swift target's
+`swiftSettings` in `Package.swift` instead. Add
+`.unsafeFlags(["-Xcc", "-I<absolute include directory>"], .when(configuration: .debug))`
+or substitute `-fmodule-map-file=<absolute map path>` for the include flag.
+Rebuild, restart the watcher and check again.
+
 Adding a stored property in XcodeApp produces this block.
 
 ```text

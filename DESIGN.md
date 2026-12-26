@@ -478,8 +478,9 @@ Only the compiler's error lines are read to decide what kind of failure it was
 --- not warnings, notes, or the source lines it quotes. A bridging header that
 cannot be read, a C header that is not found, or a module whose map cannot be
 found, is ambiguous, or does not help, is reported as a configuration problem
-that names what is missing and asks for a report, since the gap is this tool's
-rather than the developer's. Before that rule, a patch body containing the
+that names what is missing. For a missing header or a Clang diagnostic of
+`module 'X' not found`, the diagnostic shows how to set the search path or
+pass a module map. Before that rule, a patch body containing the
 string `"'Wrong.h' file not found"` was classified as a missing header.
 
 Not covered, and reported as a configuration problem when it matters:
