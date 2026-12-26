@@ -609,11 +609,16 @@ swift-ember wait --after 81234:5
 
   | Exit | `outcome` |
   | --- | --- |
-  | 0 | `reloaded`, or `rebuilt` by an automatic rebuild |
+  | 0 | `unchanged` (nothing to apply in the saved files), `reloaded`, or `rebuilt` by an automatic rebuild |
   | 2 | `rebuild_required` or `rebuild_failed` |
   | 3 | `error` or `session_uncertain` |
   | 4 | `timed_out` |
   | 5 | `not_running` |
+
+  `unchanged` compares the save with the watcher's last applied sources
+  without checking whether the app is running. If `event.at` predates your
+  save, wait again with the returned cursor. A comment-only save can time
+  out when the same module has an unused addition pending.
 
   A `rebuild_required` event with `rebuilding: true` is followed by the
   automatic rebuild, so `wait` reports the rebuild's result instead.
@@ -636,6 +641,7 @@ process ID.
 | `connection_refused` | `message` and, when available, `processId` |
 | `process_restarted` | `processId` of the relaunched app, `previousProcessId`, the pending source `paths`, and `message` |
 | `disconnected`, `stopped` | Common fields only |
+| `unchanged` | `paths` lists the saved files. `pending` lists unapplied sources in other modules after a failure or an unused addition. The next save in each such module retries its sources. |
 | `reloaded` | `generation`, `declarations`, `carried`, `verified`, `registered`, `refreshed`, `oneShot`, `timings`, and `totalMs` |
 | `error`, `rebuild_required`, `session_uncertain` | `stage`, `subject`, `reason`, `recovery`, and, when available, `suggestion`; `rebuild_required` adds `rebuilding: true` when an automatic rebuild follows |
 | `warning`, `rebuild_failed` | `message` |

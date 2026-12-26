@@ -60,6 +60,20 @@ private func wait(
     }
 }
 
+@Test func waitReturnsTheFirstOutcomeEvenWhenAnotherSaveFollows() throws {
+    let file = EventFile()
+    try file.event(1, "unchanged", #","paths":["/A.swift"],"pending":["/B.swift"]"#)
+    try file.event(2, "reloaded")
+    let (code, doc) = try wait(file, after: EventCursor(pid: 100, seq: 0))
+    #expect(code == 0)
+    #expect(doc["outcome"] as? String == "unchanged")
+    #expect((doc["event"] as? [String: Any])?["paths"] as? [String] == ["/A.swift"])
+    #expect((doc["event"] as? [String: Any])?["pending"] as? [String] == ["/B.swift"])
+    #expect(doc["cursor"] as? String == "100:1")
+    let (_, next) = try wait(file, after: EventCursor(pid: 100, seq: 1))
+    #expect(next["outcome"] as? String == "reloaded")
+}
+
 @Test func waitSkipsWhatTheCursorAlreadySawAndReturnsTheFirstOutcome() throws {
     let file = EventFile()
     try file.event(1, "started")
@@ -96,7 +110,7 @@ func eachOutcomeHasItsOwnExitCode(type: String, extra: String, outcome: String, 
 /// keeps waiting and hands it back with the events that came before.
 @Test func aRelaunchNoticeIsNotTheOutcomeOfASave() throws {
     let file = EventFile()
-    try file.event(1, "process_restarted", #","processId":7,"previousProcessId":6,"paths":["/A.swift"]"#)
+    try file.event(1, "process_restarted", #","processId":7,"previousProcessId":6,"paths":["/A.swift"],"pending":["/B.swift"]"#)
     try file.event(2, "reloaded", #","generation":3"#)
     let (code, doc) = try wait(file, after: EventCursor(pid: 100, seq: 0))
     #expect(code == 0)

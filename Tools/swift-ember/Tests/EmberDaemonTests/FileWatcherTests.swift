@@ -43,6 +43,16 @@ private func write(_ source: String, to url: URL) throws {
     }
 }
 
+@Test func anAtomicSaveOfIdenticalTextIsReported() throws {
+    try withWatcher { root, watcher in
+        let source = root.appendingPathComponent("Feature.swift")
+        try write("struct Feature {}", to: source)
+        try watcher.prime()
+        try write("struct Feature {}", to: source)
+        #expect(try watcher.poll() == [.init(url: source, kind: .modified)])
+    }
+}
+
 @Test func removingASourceIsReported() throws {
     try withWatcher { root, watcher in
         let source = root.appendingPathComponent("Removed.swift")

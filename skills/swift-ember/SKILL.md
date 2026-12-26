@@ -73,6 +73,12 @@ swift-ember start --json --project App.xcodeproj --scheme App --configuration De
 3. Exit 0 with `outcome: "reloaded"` means the runtime acknowledged the
    image. Check that `event.declarations` names the edited declaration, and
    read `verified` and `oneShot` before deciding how to check behavior.
+   `unchanged` compares `event.paths` with the watcher's last applied sources
+   without checking the app is running. If `event.at` predates your save,
+   wait again with the returned cursor. `event.pending` lists unapplied files
+   in other modules after a failure or an unused addition. Each module retries
+   on its next save. A pending unused addition in your own module can make a
+   comment-only save time out.
 4. Exit 2 or 3 is a rejection. `event.stage`, `event.subject`, and
    `event.reason` say what was refused, and `event.recovery` what to do.
    `rebuild` means rebuild and relaunch the Debug app, then start a fresh
