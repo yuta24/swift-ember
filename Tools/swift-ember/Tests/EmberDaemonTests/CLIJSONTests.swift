@@ -292,6 +292,21 @@ func statusJSONShowsSessionStateWithoutExposingSigningDetails(isRunning: Bool) t
     #expect(objects.compactMap { $0["type"] as? String } == ["rebuild_started", "rebuild_completed"])
 }
 
+@Test func patchImportsWarnForSkippedModulesAndFailForCompilerErrors() throws {
+    for failures in [[], ["App\nerror: missing header"]] {
+        let report = DoctorReport(json: true)
+        let lines = JSONLines()
+        let ready = report.patchImports(["App", "Kit"], failures: failures, skipped: ["Kit not checked"])
+        report.finish(ready: ready, output: lines.append)
+        let doc = try object(#require(lines.read().first))
+        let checks = try #require(doc["checks"] as? [[String: Any]])
+        #expect(doc["ready"] as? Bool == failures.isEmpty)
+        #expect(checks.first?["name"] as? String == "Patch imports")
+        #expect(checks.first?["status"] as? String == (failures.isEmpty ? "warn" : "fail"))
+        #expect(checks.first?["notes"] as? [String] == ["Kit not checked"])
+    }
+}
+
 @Test func doctorJSONIsOneDocumentWithEveryCheck() throws {
     let root = FileManager.default.temporaryDirectory
         .appendingPathComponent("ember-doctor-json-\(UUID())", isDirectory: true)
@@ -320,6 +335,7 @@ func statusJSONShowsSessionStateWithoutExposingSigningDetails(isRunning: Bool) t
     #expect(byName["Simulator"]?["status"] as? String == "fail")
     #expect(byName["Simulator"]?["detail"] as? String == "boot the selected simulator NO-SUCH-SIMULATOR")
     #expect(byName["App binary"]?["status"] as? String == "fail")
+    #expect(byName["Patch imports"] == nil)
     #expect(byName["Sources"]?["status"] as? String == "ok")
     #expect(checks.allSatisfy { ["ok", "fail", "warn", "info"].contains($0["status"] as? String ?? "") })
     #expect(checks.allSatisfy { $0["notes"] is [String] })

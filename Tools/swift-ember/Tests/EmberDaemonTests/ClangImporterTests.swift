@@ -401,6 +401,8 @@ private func search(_ module: String, unit: String = "App", linkTarget: String,
     let explanation = try #require(PatchCompiler.explainSetup(output))
     #expect(explanation.contains("'LegacyCounter.h'"))
     #expect(explanation.contains("HEADER_SEARCH_PATHS"))
+    #expect(explanation.contains("FRAMEWORK_SEARCH_PATHS"))
+    #expect(explanation.contains("-I<absolute include directory>"))
     #expect(explanation.contains(PatchCompiler.issueURL))
 
     // A failure inside the bridging header that is not a missing file, such
@@ -498,16 +500,42 @@ func sourceErrorsStayTheDevelopersToFix(output: String) {
 /// swiftc printed in the probe, so the recovery the watcher shows is pinned
 /// and not only the classifier behind it.
 @Test(arguments: [
-    ("error: 'LegacyCounter.h' file not found\nerror: failed to import bridging header '/B.h'", EmberError.Recovery.configure),
-    ("error: missing required module 'CBase'", .configure),
-    ("error: cannot find 'x' in scope", .editAndRetry),
+    ("B.h:1:9: fatal error: 'LegacyCounter.h' file not found", EmberError.Recovery.configure,
+     "HEADER_SEARCH_PATHS = $(inherited) $(SRCROOT)/Vendor/include"),
+    ("Bridge.h:2:9: error: module 'CBase' not found", .configure,
+     "OTHER_SWIFT_FLAGS = $(inherited) -Xcc -fmodule-map-file=<path/to/CBase.modulemap>"),
+    ("error: missing required module 'CBase'", .configure, "no module map declaring it was found"),
+    ("error: cannot find 'x' in scope", .editAndRetry, ""),
+    ("Probe.swift:3:6: error: missing argument for parameter 'b' in call", .editAndRetry, ""),
 ])
-func compileFailuresCarryTheRightRecovery(output: String, expected: EmberError.Recovery) throws {
+func compileFailuresCarryTheRightRecovery(output: String, expected: EmberError.Recovery, hint: String) throws {
     let root = try temporaryDirectory("recovery")
     defer { try? FileManager.default.removeItem(at: root) }
     let compiler = root.appendingPathComponent("swiftc")
     let message = root.appendingPathComponent("message.txt")
-    try output.write(to: message, atomically: true, encoding: .utf8)
+    let warning = """
+    Probe.swift:2:3: warning: unused value
+    1 | let label = "A.swift:1:2: note: quoted text"
+    2 |   42
+      |   `- warning: unused value
+
+    """
+    var diagnostics = String(repeating: warning, count: 25)
+    if output.contains(".h:") {
+        diagnostics += "B.h:1:9: note: in file included from B.h:1:\n1 | #import \"Bridge.h\"\n"
+        diagnostics += output + "\nerror: failed to import bridging header '/B.h'"
+    } else if output.contains("missing argument") {
+        diagnostics += """
+        \(output)
+        3 | g(a:1)
+          |      `- error: missing argument for parameter 'b' in call
+        Probe.swift:1:6: note: 'g(a:b:)' declared here
+        1 | func g(a: Int, b: Int) {}
+        """
+    } else {
+        diagnostics += output
+    }
+    try diagnostics.write(to: message, atomically: true, encoding: .utf8)
     try "#!/bin/sh\ncat '\(message.path)' >&2\nexit 1\n".write(to: compiler, atomically: true, encoding: .utf8)
     try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: compiler.path)
 
@@ -522,4 +550,55 @@ func compileFailuresCarryTheRightRecovery(output: String, expected: EmberError.R
     }
     #expect(error.stage == .compile)
     #expect(error.recovery == expected)
+    #expect(error.reason.hasPrefix(output))
+    #expect(!error.reason.contains("unused value"))
+    #expect(!error.reason.contains("quoted text"))
+    if output.contains(".h:") {
+        #expect(error.reason.contains("note: in file included from B.h:1:"))
+        #expect(error.reason.contains("1 | #import"))
+    } else if output.contains("missing argument") {
+        #expect(error.reason.contains("3 | g(a:1)"))
+        #expect(error.reason.contains("note: 'g(a:b:)' declared here"))
+    }
+    #expect(error.reason.components(separatedBy: "\n\n")[0].split(separator: "\n").count <= 12)
+    if hint.isEmpty {
+        #expect(!error.reason.contains("\n\n"))
+    } else {
+        #expect(error.reason.contains(hint))
+    }
+}
+
+@Test func patchImportChecksUseTheTargetsFlagsOrReportMissingSettings() throws {
+    let root = try temporaryDirectory("import-check")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let source = root.appendingPathComponent("Screen.swift")
+    let compiler = root.appendingPathComponent("swiftc")
+    try """
+    #!/bin/sh
+    echo "$@" >&2
+    exit 1
+    """.write(to: compiler, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: compiler.path)
+    var context = BuildContext(
+        moduleName: "App", swiftCompilerPath: compiler.path, swiftCompilerVersion: "test",
+        targetTriple: "arm64-apple-ios16.0-simulator", sdkPath: "/", sdkName: "iphonesimulator",
+        appBinaryPath: "/App", moduleSearchPaths: [], extraCompilerFlags: ["-DAppOnly"],
+        sourceRoots: [root.path], bundleIdentifier: "dev.ember.tests")
+    context.sourceModules = [source.path: "Feature"]
+    for flags in [nil, ["-DFeatureOnly"]] {
+        context.xcodeSourceTargets = [.init(directory: root.path, module: "Feature", compilerFlags: flags)]
+        var resolver = ModuleResolver(context: context, cacheDirectory: root)
+        let resolution = try resolver.resolve(source).get()
+        let probe = PatchCompiler(context: context, workDirectory: root)
+        switch probe.checkImport(resolution, resolver: &resolver) {
+        case .unchecked: #expect(flags == nil)
+        case .failed(let reason):
+            #expect(reason.contains("-typecheck"))
+            #expect(reason.contains("-DFeatureOnly"))
+            #expect(!reason.contains("-DAppOnly"))
+            let line = try String(contentsOf: root.appendingPathComponent("Probe.swift"), encoding: .utf8)
+            #expect(line == "@testable import Feature\n")
+        case .passed: Issue.record("the test compiler always fails")
+        }
+    }
 }
