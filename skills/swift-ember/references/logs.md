@@ -101,13 +101,20 @@ subject. The reason can span multiple lines.
 
 Use `recovery` to choose the next step: `editAndRetry` means fix the source
 and save again, `rebuild` a new Debug build and relaunch, `configure` the
-project setup, `restart` a fresh app process, and `retry` waiting for source
+project setup, `restart` a fresh app process, `reconnect` a device the change
+never reached, and `retry` waiting for source
 writes to finish. The text log's `Action:` line says the same. `fix the source and save
 again.` covers recoverable errors such as Swift compiler diagnostics.
 `full rebuild required.` calls for a new Debug build and relaunch.
 `fix the project configuration.` calls for checking target membership and setup.
 `restart the app.` or `Not patching: this process cannot be described any more.`
 calls for a fresh app process. If the build changed, restart the watcher as well.
+`reconnect the device and unlock it, then bring the app to the foreground. If
+the app was deleted, install and launch it again. A change that was not
+delivered is sent with the next edit; if the watcher has stopped, start it
+again.` calls for reconnecting the device. The app's process was not touched,
+so it does not need a restart. The next edit saved in the same module also
+sends the change that was not delivered.
 `wait for source writes to finish and retry the command.` calls for waiting
 until the source tree is stable.
 

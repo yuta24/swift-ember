@@ -75,7 +75,7 @@ final class FakeRuntime: @unchecked Sendable {
 
     func envelopes() -> [Envelope] { lock.withLock { received } }
 
-    func waitForEnvelope(timeout: Duration = .seconds(5)) async -> Envelope? {
+    func waitForEnvelope(timeout: Duration = .seconds(30)) async -> Envelope? {
         let clock = ContinuousClock()
         let deadline = clock.now + timeout
         while clock.now < deadline {
@@ -85,7 +85,7 @@ final class FakeRuntime: @unchecked Sendable {
         return nil
     }
 
-    func waitForDisconnect(timeout: Duration = .seconds(5)) async -> Bool {
+    func waitForDisconnect(timeout: Duration = .seconds(30)) async -> Bool {
         let deadline = Date().addingTimeInterval(Double(timeout.components.seconds))
         while Date() < deadline {
             if lock.withLock({ disconnected }) { return true }

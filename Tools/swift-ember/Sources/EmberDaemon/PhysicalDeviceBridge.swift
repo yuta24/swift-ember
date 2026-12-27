@@ -158,7 +158,8 @@ final class PhysicalDeviceBridge: @unchecked Sendable {
         try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
         let requestFile = staging.appendingPathComponent("\(requestID).json")
         try JSONEncoder.sorted.encode(envelope).write(to: requestFile, options: .atomic)
-        try copyToDevice(source: staging, destination: "Documents/\(TransportPath.requests)")
+        try copyToDevice(source: staging, destination: "Documents/\(TransportPath.requests)",
+                         recovery: .restart)
 
         let response = workDirectory.appendingPathComponent("response-\(requestID).json")
         defer { try? FileManager.default.removeItem(at: response) }
@@ -285,13 +286,17 @@ final class PhysicalDeviceBridge: @unchecked Sendable {
         return String(line.dropFirst("TeamIdentifier=".count))
     }
 
-    private func copyToDevice(source: URL, destination: String) throws {
+    /// A copy before the load request cannot have touched the process, so it
+    /// reports `.reconnect`; `requestLoad` passes `.restart` because the state
+    /// after a request that may have landed is unknown.
+    private func copyToDevice(source: URL, destination: String,
+                              recovery: EmberError.Recovery = .reconnect) throws {
         let result = try runner("/usr/bin/xcrun", copyToArguments(source: source.path,
                                                                     destination: destination))
         guard result.exitCode == 0 else {
             throw EmberError(stage: .transfer, subject: source.lastPathComponent,
                               reason: "devicectl could not copy to the physical device: \(result.combinedOutput.trimmingCharacters(in: .whitespacesAndNewlines))",
-                              recovery: .restart)
+                              recovery: recovery)
         }
     }
 
