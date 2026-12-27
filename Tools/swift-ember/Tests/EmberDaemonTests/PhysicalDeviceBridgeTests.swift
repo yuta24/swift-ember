@@ -52,6 +52,14 @@ private final class DeviceCommandRecorder: @unchecked Sendable {
     var startedRuntimeLogTransfers: Int { lock.withLock { runtimeLogTransfersStarted } }
     private var response: Data?
     var status: Data?
+    var replyProcess: Int32 = 42
+    var loadResult: LoadPatchResult?
+    var loseReply = false
+    var polledForReply: Bool {
+        calls.contains { $0.1.contains { $0.contains("SpliceResponses/") } }
+    }
+    private var replyHeld = false
+    func holdReply(_ held: Bool) { lock.withLock { replyHeld = held } }
 
     func delayRuntimeLogs(by interval: TimeInterval) {
         lock.withLock { runtimeLogDelay = interval }
@@ -112,9 +120,9 @@ private final class DeviceCommandRecorder: @unchecked Sendable {
                 }
             } else {
                 requestToken = try request.decode(TestDeviceLoadCommand.self).token
-                let result = LoadPatchResult.loaded(generation: 1, durationMs: 2,
+                let result = loadResult ?? LoadPatchResult.loaded(generation: 1, durationMs: 2,
                                                     registered: 1, refreshed: "layout")
-                let deviceReply = TestDeviceLoadReply(result: result, processId: 42)
+                let deviceReply = TestDeviceLoadReply(result: result, processId: replyProcess)
                 let reply = try Envelope(type: "loadResult", requestId: request.requestId,
                                          payload: deviceReply)
                 response = try JSONEncoder().encode(reply)
@@ -124,6 +132,13 @@ private final class DeviceCommandRecorder: @unchecked Sendable {
         if arguments.prefix(4) == ["devicectl", "device", "copy", "from"],
            let destination = value(after: "--destination", in: arguments),
            let source = value(after: "--source", in: arguments) {
+            if loseReply && source.contains("SpliceResponses") {
+                throw EmberError(stage: .load, subject: "patch", reason: "lost reply", recovery: .restart)
+            }
+            // Leave the reply unavailable until the test completes the heartbeat.
+            if source.contains("SpliceResponses"), lock.withLock({ replyHeld }) {
+                return .init(exitCode: 1, combinedOutput: "reply pending")
+            }
             let data = source.hasSuffix("splice-device-status.json") ? status : response
             if let data { try data.write(to: URL(fileURLWithPath: destination), options: .atomic) }
         }
@@ -378,4 +393,188 @@ private func deviceContext(signingIdentity: String? = "SIGNING") -> BuildContext
                                       workDirectory: root, runner: recorder.run)
     #expect(throws: EmberError.self) { _ = try bridge.deliver(image) }
     #expect(recorder.calls.isEmpty)
+}
+
+private struct DeviceSave {
+    let recorder = DeviceCommandRecorder()
+    let context = deviceContext()
+    let server: IPCServer
+    let coordinator: PatchCoordinator
+    let file: URL
+
+    init(root: URL) async throws {
+        server = try IPCServer()
+        file = root.appendingPathComponent("Value.swift")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        try "func value() -> Int { 1 }".write(to: file, atomically: true, encoding: .utf8)
+        var build = context
+        build.swiftCompilerPath = "/usr/bin/true"
+        build.sourceRoots = [root.path]
+        let bridge = PhysicalDeviceBridge(context: build, workDirectory: root, runner: recorder.run)
+        coordinator = PatchCoordinator(
+            context: build, server: server, workDirectory: root, deliver: { $0 },
+            inventory: ModuleInventory(keys: ["App": 1]), buildUUIDs: [], sourceResolver: nil,
+            physicalDevice: bridge)
+        try await coordinator.primeBaselines(from: [root])
+        try await coordinator.announceSession()
+    }
+
+    func connect(_ pid: Int32) throws {
+        recorder.status = try JSONEncoder().encode(TestDeviceStatus(
+            protocolVersion: EmberProtocol.version, token: server.token,
+            buildIdentity: context.identity, processId: pid,
+            loadedGenerations: [], expectedBuildUUIDs: [], buildMatchesProcess: true))
+    }
+
+    func save(_ value: Int) async throws -> PatchCoordinator.Outcome {
+        try "func value() -> Int { \(value) }".write(to: file, atomically: true, encoding: .utf8)
+        return await coordinator.handle(change: file)
+    }
+}
+
+@Test func deviceLoadByTheRelaunchedProcessRequiresAnotherRestart() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let h = try await DeviceSave(root: root)
+    try h.connect(41)
+    guard case .rejected(let error) = try await h.save(2) else {
+        Issue.record("the replacement process loaded its predecessor's patch")
+        return
+    }
+    #expect(error.recovery == .restart)
+    try h.connect(42)
+    #expect(try await h.coordinator.maintainPhysicalSession())
+    guard case .sessionUncertain = try await h.save(1) else {
+        Issue.record("reverting hid a patch loaded by the replacement process")
+        return
+    }
+    try h.connect(43)
+    h.recorder.replyProcess = 43
+    guard case .applied = try await h.save(2) else {
+        Issue.record("the next process could not apply the edit")
+        return
+    }
+}
+
+@Test func deviceSaveWithoutAProcessWaitsForConnection() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let h = try await DeviceSave(root: root)
+    h.recorder.loseReply = true
+    guard case .rejected(let error) = try await h.save(2) else {
+        Issue.record("expected a connection failure")
+        return
+    }
+    #expect(error.recovery == .reconnect)
+    #expect(h.recorder.calls.allSatisfy { !$0.1.contains("Documents/SpliceRequests") })
+    #expect(await h.coordinator.isUncertain == false)
+
+    try h.connect(42)
+    guard case .rejected(let lost) = try await h.save(2) else {
+        Issue.record("expected a lost load reply")
+        return
+    }
+    #expect(lost.recovery == .restart)
+    #expect(try await h.coordinator.maintainPhysicalSession())
+    #expect(await h.coordinator.isUncertain)
+    h.recorder.loseReply = false
+    try h.connect(43)
+    h.recorder.replyProcess = 43
+    #expect(try await h.coordinator.maintainPhysicalSession())
+    guard case .applied = try await h.save(2) else {
+        Issue.record("the retry after relaunch did not apply")
+        return
+    }
+}
+
+@Test(arguments: [LoadPatchResult.failed(stage: .load, message: "failed"),
+                  .rejected(reason: "rejected")])
+func aDeviceRefusalFromANewProcessRestoresTheBuild(result: LoadPatchResult) async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let h = try await DeviceSave(root: root)
+    try h.connect(42)
+    guard case .applied = try await h.save(2) else {
+        Issue.record("the first patch did not apply")
+        return
+    }
+    h.recorder.replyProcess = 43
+    h.recorder.loadResult = result
+    guard case .rejected = try await h.save(3) else {
+        Issue.record("expected a refusal")
+        return
+    }
+    #expect(await h.coordinator.takeProcessRestart()?.processId == 43)
+    guard case .unchanged = try await h.save(1) else {
+        Issue.record("the refusal left the previous process's baseline in place")
+        return
+    }
+}
+
+@Test(arguments: [true, false])
+func heartbeatFindsTheNewProcessDuringLoad(oldProcessReplies: Bool) async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let h = try await DeviceSave(root: root)
+    try h.connect(41)
+    h.recorder.replyProcess = oldProcessReplies ? 41 : 42
+    h.recorder.holdReply(true)
+    async let save = h.save(2)
+    defer { h.recorder.holdReply(false) }
+    try await eventually(timeout: .seconds(8)) {
+        h.recorder.polledForReply
+    }
+    try #require(h.recorder.polledForReply)
+    try h.connect(42)
+    try #require(try await h.coordinator.maintainPhysicalSession())
+    // Runtime log deduplication is per process and uses the cached connection.
+    let log = RuntimeLogMessage(level: .info, message: "connected")
+    #expect(await h.coordinator.reportToRuntime(log))
+    h.recorder.holdReply(false)
+    guard case .rejected(let error) = try await save else {
+        Issue.record("committed a patch across a relaunch")
+        return
+    }
+    #expect(await h.coordinator.reportToRuntime(log) == false, "the reply replaced the heartbeat's process")
+    if oldProcessReplies {
+        #expect(error.recovery == .editAndRetry)
+        #expect(await h.coordinator.isUncertain == false)
+        h.recorder.replyProcess = 42
+        guard case .applied = try await h.save(2) else {
+            Issue.record("the replacement process missed the pending save")
+            return
+        }
+    } else {
+        #expect(error.recovery == .restart)
+        #expect(await h.coordinator.isUncertain)
+        #expect(try await h.coordinator.maintainPhysicalSession())
+        #expect(await h.coordinator.isUncertain)
+    }
+}
+
+@Test func transientDeviceStatusFailureDefersTheSameSave() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let h = try await DeviceSave(root: root)
+    try h.connect(42)
+    guard case .applied = try await h.save(2) else {
+        Issue.record("the initial save failed")
+        return
+    }
+    let before = h.recorder.calls.count
+    h.recorder.status = nil
+    guard case .rejected(let error) = try await h.save(3) else {
+        Issue.record("the save used a stale connection")
+        return
+    }
+    #expect(error.recovery == .reconnect)
+    #expect(await h.coordinator.hasPhysicalProcess == false)
+    let calls = h.recorder.calls.dropFirst(before)
+    #expect(calls.allSatisfy { !$0.1.contains("Documents/SpliceRequests") })
+    try h.connect(42)
+    h.recorder.loadResult = .loaded(generation: 2, durationMs: 2, registered: 1, refreshed: "layout")
+    guard case .applied = try await h.save(3) else {
+        Issue.record("saving the same text after reconnection did not apply the patch")
+        return
+    }
 }

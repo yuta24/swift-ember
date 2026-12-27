@@ -72,7 +72,7 @@ public struct Options {
 
       wait --after <cursor>          the cursor from start --json, status --json or the last wait
       --timeout <seconds>            give up after this long (default 60)
-      exit status                    0 reloaded or rebuilt, 2 rebuild required or failed,
+      exit status                    0 unchanged, reloaded or rebuilt, 2 rebuild required or failed,
                                      3 rejected, 4 timed out, 5 watcher not running
 
     Installing the integration:
