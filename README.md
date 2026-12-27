@@ -667,7 +667,7 @@ process ID.
 `oneShot` entries have a `name` and a `scope` (`instance` or `process`).
 `timings` lists only measured stages, each with `generation`, `stage`,
 `durationMs`, and `success`. `recovery` is one of `editAndRetry`, `rebuild`,
-`restart`, `configure`, or `retry`.
+`restart`, `reconnect`, `configure`, or `retry`.
 
 `process_restarted` means a different process of the watched build connected
 after patches had been applied to the one before it. A relaunched app starts

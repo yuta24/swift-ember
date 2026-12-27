@@ -24,6 +24,8 @@ public struct EmberError: Error, Codable, Sendable, CustomStringConvertible {
         case rebuild
         /// The process may be in an uncertain state.
         case restart
+        /// The change never reached the device; the process was untouched.
+        case reconnect
         /// Nothing is wrong with the source or the process; the project is not
         /// set up the way this tool needs. Distinct from `rebuild` because
         /// building again changes nothing until a setting does.
@@ -55,6 +57,12 @@ public struct EmberError: Error, Codable, Sendable, CustomStringConvertible {
         case .editAndRetry: "Action: fix the source and save again."
         case .rebuild: "Action: full rebuild required."
         case .restart: "Action: restart the app."
+        case .reconnect: """
+            Action: reconnect the device and unlock it, then bring the app to the \
+            foreground. If the app was deleted, install and launch it again. A \
+            change that was not delivered is sent with the next edit; if the \
+            watcher has stopped, start it again.
+            """
         case .configure: "Action: fix the project configuration."
         case .retry: "Action: wait for source writes to finish and retry the command."
         }

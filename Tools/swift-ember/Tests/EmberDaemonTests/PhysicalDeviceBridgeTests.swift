@@ -36,6 +36,9 @@ private final class DeviceCommandRecorder: @unchecked Sendable {
     var calls: [(String, [String])] { lock.withLock { recordedCalls } }
     var appTeam = "TEAM"
     var patchTeam = "TEAM"
+    /// devicectl output to fail a `copy to` with, keyed by the exact
+    /// destination argument. Empty when every copy succeeds.
+    var copyToFailures: [String: String] = [:]
     var requestToken: String?
     private var recordedRuntimeLog: RuntimeLogMessage?
     private var recordedRuntimeLogs: [RuntimeLogMessage] = []
@@ -75,6 +78,12 @@ private final class DeviceCommandRecorder: @unchecked Sendable {
         }
         if executable == "/usr/bin/codesign" {
             return .init(exitCode: 0, combinedOutput: "")
+        }
+
+        if arguments.prefix(4) == ["devicectl", "device", "copy", "to"],
+           let destination = value(after: "--destination", in: arguments),
+           let failure = lock.withLock({ copyToFailures[destination] }) {
+            return .init(exitCode: 1, combinedOutput: failure)
         }
 
         if let destination = value(after: "--destination", in: arguments),
@@ -256,6 +265,82 @@ private func deviceContext(signingIdentity: String? = "SIGNING") -> BuildContext
     try await eventually { recorder.runtimeLogs.last == latest }
     #expect(recorder.runtimeLogs == [first, latest])
     #expect(recorder.startedRuntimeLogTransfers == 2)
+}
+
+@Test func aSessionCopyFailureAdvisesReconnectingRatherThanRestarting() throws {
+    let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent("device-session-failure-\(UUID().uuidString)", isDirectory: true)
+    let recorder = DeviceCommandRecorder()
+    recorder.copyToFailures["Documents/splice-session.json"] =
+        "ERROR: the device is not connected"
+    let context = deviceContext()
+    let bridge = PhysicalDeviceBridge(context: context, workDirectory: root,
+                                      runner: recorder.run)
+    do {
+        try bridge.writeSession(token: "token", buildIdentity: context.identity,
+                                buildUUIDs: ["uuid"])
+        Issue.record("a failed session copy should throw")
+    } catch let error as EmberError {
+        #expect(error.stage == .transfer)
+        #expect(error.subject == "splice-session.json")
+        #expect(error.reason.contains("devicectl could not copy to the physical device"))
+        #expect(error.reason.contains("the device is not connected"))
+        #expect(error.recovery == .reconnect)
+        #expect(!error.description.contains("restart the app"))
+        #expect(error.description.contains("Action: reconnect the device and unlock it"))
+        #expect(error.description.contains("A change that was not delivered is sent with the next edit"))
+    }
+}
+
+@Test func aPatchCopyFailureAdvisesReconnectingRatherThanRestarting() throws {
+    let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent("device-patch-failure-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let image = root.appendingPathComponent("Patch_001.dylib")
+    try Data("image".utf8).write(to: image)
+
+    let recorder = DeviceCommandRecorder()
+    recorder.copyToFailures["Documents/Patches"] = "ERROR: the device is locked"
+    let bridge = PhysicalDeviceBridge(context: deviceContext(), workDirectory: root,
+                                      runner: recorder.run)
+    do {
+        _ = try bridge.deliver(image)
+        Issue.record("a failed patch copy should throw")
+    } catch let error as EmberError {
+        #expect(error.stage == .transfer)
+        #expect(error.subject == "Patches")
+        #expect(error.reason.contains("the device is locked"))
+        #expect(error.recovery == .reconnect)
+        #expect(!error.description.contains("restart the app"))
+        #expect(error.description.contains("Action: reconnect the device and unlock it"))
+    }
+}
+
+@Test func aRequestCopyFailureStillRequiresARestart() async throws {
+    let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent("device-request-failure-\(UUID().uuidString)", isDirectory: true)
+    let recorder = DeviceCommandRecorder()
+    let context = deviceContext()
+    let bridge = PhysicalDeviceBridge(context: context, workDirectory: root,
+                                      runner: recorder.run)
+    try bridge.writeSession(token: "token", buildIdentity: context.identity,
+                            buildUUIDs: ["uuid"])
+    recorder.copyToFailures["Documents/SpliceRequests"] =
+        "ERROR: the device is not connected"
+    let request = LoadPatchRequest(generation: 1, path: "Documents/Patches/Patch_001.dylib",
+                                   buildIdentity: context.identity, buildUUIDs: ["uuid"],
+                                   declarations: ["Cart.discountLabel()"])
+    do {
+        _ = try await bridge.requestLoad(request)
+        Issue.record("a failed request copy should throw")
+    } catch let error as EmberError {
+        #expect(error.stage == .transfer)
+        #expect(error.subject == "SpliceRequests")
+        #expect(error.reason.contains("the device is not connected"))
+        #expect(error.recovery == .restart)
+        #expect(error.description.contains("Action: restart the app."))
+    }
 }
 
 @Test func aPatchSignedByAnotherTeamIsNeverTransferred() throws {
