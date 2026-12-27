@@ -1,4 +1,5 @@
 import Darwin
+import EmberCore
 import Foundation
 
 /// The background watcher's NDJSON events, the same lines `watch --json`
@@ -139,7 +140,9 @@ public enum Wait {
         case "rebuild_completed": .rebuilt
         case "rebuild_required": (event.object["rebuilding"] as? Bool == true) ? nil : .rebuildRequired
         case "rebuild_failed": .rebuildFailed
-        case "error": event.object["stage"] as? String == "watch" ? nil : .error
+        case "error" where event.object["stage"] as? String == Stage.watch.rawValue
+            && event.object["recovery"] as? String == EmberError.Recovery.retry.rawValue: nil
+        case "error": .error
         case "session_uncertain": .sessionUncertain
         default: nil
         }

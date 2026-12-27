@@ -172,18 +172,24 @@ public actor PatchCoordinator {
                 inventory: ModuleInventory? = nil,
                 buildUUIDs: [String]? = nil,
                 sourceResolver: ModuleResolver? = nil) {
+        let device = context.deviceIdentifier.map { _ in
+            PhysicalDeviceBridge(context: context, workDirectory: workDirectory)
+        }
+        self.init(context: context, server: server, workDirectory: workDirectory,
+                  deliver: deliver, inventory: inventory, buildUUIDs: buildUUIDs,
+                  sourceResolver: sourceResolver, physicalDevice: device)
+    }
+
+    init(context: BuildContext, server: IPCServer, workDirectory: URL,
+         deliver: (@Sendable (URL) throws -> URL)?, inventory: ModuleInventory?,
+         buildUUIDs: [String]?, sourceResolver: ModuleResolver?, physicalDevice: PhysicalDeviceBridge?) {
         self.context = context
         self.server = server
         self.compiler = PatchCompiler(context: context, workDirectory: workDirectory)
-        if context.deviceIdentifier == nil {
-            self.simulatorContainer = SimulatorContainer(
-                bundleIdentifier: context.bundleIdentifier,
-                deviceIdentifier: context.simulatorIdentifier)
-            self.physicalDevice = nil
-        } else {
-            self.simulatorContainer = nil
-            self.physicalDevice = PhysicalDeviceBridge(context: context, workDirectory: workDirectory)
-        }
+        self.physicalDevice = physicalDevice
+        self.simulatorContainer = physicalDevice == nil ? SimulatorContainer(
+            bundleIdentifier: context.bundleIdentifier,
+            deviceIdentifier: context.simulatorIdentifier) : nil
         self.resolver = sourceResolver ?? ModuleResolver(
             context: context,
             cacheDirectory: workDirectory.appendingPathComponent("package-manifest-cache", isDirectory: true))
@@ -750,6 +756,7 @@ public actor PatchCoordinator {
         var inputSet: Set<URL> = []
         var directlyTouchedTargets: Set<String> = []
         var resolutions: [URL: ModuleResolver.Resolution] = [:]
+        var safelyObservedURLs: Set<URL> = []
         var unresolved: [String] = []
         var unresolvedURLs: Set<URL> = []
         var requiresConfiguration = false
@@ -767,6 +774,15 @@ public actor PatchCoordinator {
             case .unresolved(let failure):
                 inputSet.insert(url)
                 if added.contains(url) { unbuiltSources.insert(url) }
+                // An existing unowned source can release a blocked save only
+                // when its bytes match the build. It contributes no patch.
+                if failure.hasNoOwner, !unbuiltSources.contains(url),
+                   let baseline = baselines[url],
+                   let current = try? String(contentsOf: url, encoding: .utf8),
+                   current.utf8.elementsEqual(baseline.utf8) {
+                    safelyObservedURLs.insert(url)
+                    continue
+                }
                 if failure.hasNoOwner && unbuiltSources.contains(url) {
                     unresolved.append(failure.rebuildDescription)
                 } else {
@@ -804,7 +820,6 @@ public actor PatchCoordinator {
         var noChangeURLs: Set<URL> = []
         var refusal: EmberError?
         var refusedURLs: Set<URL> = []
-        var safelyObservedURLs: Set<URL> = []
 
         // One classification timing for the atomic unit. Indexing is the bulk
         // of this stage, and splitting it into one row per file would make the
@@ -1103,10 +1118,13 @@ public actor PatchCoordinator {
         // baselines would leave a relaunched one with only the latest delta.
         let epochBeforeCheck = processEpoch
         if let physicalDevice {
-            if let processId = physicalDevice.connectedProcess() {
-                processDidConnect(processId)
-                physicalProcessId = processId
+            physicalProcessId = physicalDevice.connectedProcess()
+            guard let physicalProcessId else {
+                return .rejected(EmberError(stage: .transfer, subject: subject,
+                                             reason: "could not confirm the running app process on the device",
+                                             recovery: .reconnect))
             }
+            processDidConnect(physicalProcessId)
         } else if let hello = server.currentSession?.hello, provesCurrentBuild(hello) {
             processDidConnect(hello.processId)
         }
@@ -1172,13 +1190,19 @@ public actor PatchCoordinator {
             // The process this request is for, fixed before anything is
             // awaited. A device reply names the process that answered it; a
             // socket request is attributed to the session it was written to.
-            var recipient = physicalDevice == nil ? nil : physicalProcessId
+            let deviceAtSend = physicalProcessId
+            var recipient = deviceAtSend
             let epochAtSend = processEpoch
             do {
                 if let physicalDevice {
                     let reply = try await physicalDevice.requestLoad(request)
                     recipient = reply.processId
-                    physicalProcessId = reply.processId
+                    // The reply can be the first evidence of a relaunch, even
+                    // on refusal. Do not overwrite a newer heartbeat.
+                    if processEpoch == epochAtSend {
+                        physicalProcessId = reply.processId
+                        processDidConnect(reply.processId)
+                    }
                     result = reply.result
                 } else {
                     let sent = await server.requestReportingRecipient(
@@ -1196,6 +1220,12 @@ public actor PatchCoordinator {
             switch result {
             case .loaded(let echoed, _, let registered, let refresh):
                 timeline.record(.load, since: start, success: true)
+                if let deviceAtSend, recipient != deviceAtSend {
+                    throw poison(EmberError(
+                        stage: .load, subject: subject,
+                        reason: "the relaunched app loaded a patch prepared for the previous process",
+                        recovery: .restart), process: recipient)
+                }
                 guard echoed == next else {
                     throw poison(EmberError(
                         stage: .register, subject: subject,
@@ -1225,14 +1255,10 @@ public actor PatchCoordinator {
                 throw isUncertain ? poison(failure, process: recipient) : failure
             }
 
-            // Awaiting the answer let other work onto the actor. If a
-            // relaunch was noticed meanwhile, the baselines now describe a
-            // process this image was never computed for; if the answer came
-            // from a process other than the one described, that process loaded
-            // a patch computed for its predecessor. Either way the sources stay
-            // pending for the next save instead of being recorded as applied.
+            // An answer from the previous process cannot advance the new
+            // process's baselines, even if the old process loaded the image.
             guard processEpoch == epochAtSend else { throw relaunchedDuringLoad(next, subject: subject) }
-            if let recipient { processDidConnect(recipient) }
+            if physicalDevice == nil, let recipient { processDidConnect(recipient) }
             guard processEpoch == epochAtSend else { throw relaunchedDuringLoad(next, subject: subject) }
 
             // The only commit point. Nothing above changes the sources the

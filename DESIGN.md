@@ -927,7 +927,10 @@ An addition-only file may remain deferred because the watcher has already
 consumed its event. A refused classification records its unsafe URLs as
 blockers on the target, and later saves in that target cannot bypass them. A
 safe event for the blocker clears it and retries the complete target without
-requiring another save of the other files. Targets from different modules join
+requiring another save of the other files. For an existing file that belongs
+to no target, restoring its baseline contents clears the blocker. Saving that
+file unchanged at its baseline also lets other edits in the same save proceed.
+Targets from different modules join
 one image only when the same watcher poll touches them; a later retry of one
 target does not silently pull in an unrelated deferred target.
 
@@ -2176,9 +2179,10 @@ the simulator is enough --- so `hello` carries the pid and only a
 different one clears the flag.
 
 The pid recorded is the one the request was handed to, read in the same
-snapshot as the connection it was written to (a device reply names the
-process that answered; before an answer, the process the status file last
-named). It used to be read after the failure, from whatever the session
+snapshot as the connection it was written to. On a device the watcher
+requires a matching status before sending a patch. Until a reply names the
+answering process, a failure is attributed to the pid from that check.
+The old code read the pid after the failure, from whatever the session
 said by then, and that was the wrong process both ways: a disconnect clears
 the session before it fails the request, so the flag recorded no process
 and the same pid redialling a second later cleared it; a relaunch that
@@ -2309,11 +2313,15 @@ from a task of its own, so a save checks the connected process before
 classifying, and again before building an image. A device process is read
 through `devicectl`, so it is checked only before an image is built and by
 the status heartbeat, every 10 seconds while connected. Until the heartbeat
-notices a device relaunch, a save that leaves a file's text unchanged is
-dropped before that check and nothing happens, so on a device the advice is
-to wait for `process_restarted` before saving. And an answer that arrives after a relaunch was
-noticed, or that came from a process other than the one the patch was
-computed for, is not committed: the sources stay pending.
+notices a device relaunch, a save of the same text can report `unchanged`
+against the previous process's sources. Save again after `process_restarted`
+to apply the pending edits. A reply from a new device process also establishes
+the relaunch, even on refusal. If that process loaded an image prepared for
+its predecessor, the watcher marks it uncertain and requires another restart.
+This precaution applies even to the first patch, when both processes may
+have started from the same build with no earlier patches.
+An answer from the old process after a relaunch cannot advance the new
+process's baselines.
 
 The generation counter continues across a relaunch. The runtime only echoes
 it, and a counter that never repeats within one watcher keeps the

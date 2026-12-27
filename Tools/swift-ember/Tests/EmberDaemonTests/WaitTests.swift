@@ -204,13 +204,22 @@ func eachOutcomeHasItsOwnExitCode(type: String, extra: String, outcome: String, 
     #expect(doc["outcome"] as? String == "not_running")
 }
 
-@Test func aFailedSourceScanIsNotTheSavesOutcome() throws {
+@Test(arguments: [EmberError.Recovery.retry, .editAndRetry])
+func waitSkipsOnlyRetriedWatchErrors(recovery: EmberError.Recovery) throws {
     let file = EventFile()
-    try file.event(1, "error", #","stage":"watch","recovery":"retry""#)
-    try file.event(2, "reloaded")
-    let (code, doc) = try wait(file, after: EventCursor(pid: 100, seq: 0))
-    #expect(code == 0)
-    #expect((doc["events"] as? [[String: Any]])?.first?["stage"] as? String == "watch")
+    let output = WatchOutput(json: false, eventLog: WatchOutput.eventLog(appendingTo: file.url),
+                             writeLine: { _ in })
+    output.report(.error(EmberError(stage: .watch, subject: "A.swift", reason: "read failed",
+                                    recovery: recovery)))
+    output.report(.unchanged(paths: ["A.swift"], pending: []))
+    output.finish()
+    let (code, doc) = try wait(file, after: EventCursor(pid: getpid(), seq: 0), pid: getpid())
+    if recovery == .retry {
+        let events = try #require(doc["events"] as? [[String: Any]])
+        #expect(events.first?["stage"] as? String == Stage.watch.rawValue)
+    }
+    #expect(code == (recovery == .retry ? 0 : 3))
+    #expect(doc["outcome"] as? String == (recovery == .retry ? "unchanged" : "error"))
 }
 
 @Test func aWatcherWithoutAnEventFileSaysWhy() throws {

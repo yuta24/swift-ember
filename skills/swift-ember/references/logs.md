@@ -66,9 +66,10 @@ those files again, even unchanged, and wait for `reloaded`. The text log
 prints `relaunched  pid … (was pid …)` and the same paths.
 
 On a physical device the watcher notices the relaunch only at its next status
-check, up to about 10 seconds later. A save that does not change a file's
-content does nothing before then, so wait for `process_restarted` before
-saving.
+check, up to about 10 seconds later. Before that check, saving the same text
+can return `unchanged` because the watcher still compares it with the previous
+process's sources. If that happens, wait for `process_restarted`, then save
+a pending file in the same module again.
 
 ## Applied
 
@@ -102,9 +103,12 @@ subject. The reason can span multiple lines.
 Use `recovery` to choose the next step: `editAndRetry` means fix the source
 and save again, `rebuild` a new Debug build and relaunch, `configure` the
 project setup, `restart` a fresh app process, `reconnect` a device the change
-never reached, and `retry` waiting for source
-writes to finish. The text log's `Action:` line says the same. `fix the source and save
-again.` covers recoverable errors such as Swift compiler diagnostics.
+never reached, and `retry` waiting for source writes to finish.
+
+When a source scan fails with `retry`, the watcher prints that it will retry
+automatically and omits the `Action:` line. For other failures, read the
+`Action:` line for recovery steps. `fix the source and save again.` covers
+recoverable errors such as Swift compiler diagnostics.
 `full rebuild required.` calls for a new Debug build and relaunch.
 `fix the project configuration.` calls for checking target membership and setup.
 `restart the app.` or `Not patching: this process cannot be described any more.`
@@ -115,8 +119,8 @@ delivered is sent with the next edit; if the watcher has stopped, start it
 again.` calls for reconnecting the device. The app's process was not touched,
 so it does not need a restart. The next edit saved in the same module also
 sends the change that was not delivered.
-`wait for source writes to finish and retry the command.` calls for waiting
-until the source tree is stable.
+If a command prints `wait for source writes to finish and retry the command.`,
+run it again once the source tree is stable.
 
 For a `[COMPILE]` import failure, run `swift-ember doctor` against the same
 Debug build and source roots. **Patch imports** shows the module and compiler

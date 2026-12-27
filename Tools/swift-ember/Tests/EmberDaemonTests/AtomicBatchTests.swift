@@ -56,7 +56,7 @@ private final class PoisonThenLoadSequence: @unchecked Sendable {
 }
 
 private func atomicHarness(
-    sources: [String], deliveryFailures: Int = 0, failFirstCompile: Bool = false
+    sources: [String], unownedLast: Bool = false, deliveryFailures: Int = 0, failFirstCompile: Bool = false
 ) async throws -> AtomicHarness {
     let root = FileManager.default.temporaryDirectory
         .appendingPathComponent("ember-atomic-batch-\(UUID().uuidString)")
@@ -85,13 +85,17 @@ private func atomicHarness(
     }
     let server = try IPCServer()
     let port = try await server.start()
-    let context = BuildContext(
+    var context = BuildContext(
         moduleName: "Fixture", swiftCompilerPath: failFirstCompile ? compiler.path : "/usr/bin/true",
         swiftCompilerVersion: "test", targetTriple: "arm64-apple-macosx26.0",
         sdkPath: "/", sdkName: "macosx",
         appBinaryPath: root.appendingPathComponent("app").path,
         moduleSearchPaths: [root.path], extraCompilerFlags: [],
         sourceRoots: [root.path], bundleIdentifier: "dev.swift-ember.atomic-tests")
+    if unownedLast {
+        context.xcodeSourceTargets = []
+        context.sourceModules = [subjects[0].path: "Fixture"]
+    }
     let coordinator = PatchCoordinator(
         context: context, server: server,
         workDirectory: root.appendingPathComponent("patches"),
@@ -1349,4 +1353,32 @@ func aCommentWithAnUnusedAdditionInAnotherModule(uncertain: Bool) async throws {
         return
     }
     #expect(remaining.isEmpty)
+}
+
+@Test func revertingAnUnownedSourceRetriesTheBlockedSave() async throws {
+    let original = "func other() -> Int { 1 }"
+    let h = try await atomicHarness(sources: ["func value() -> Int { 1 }", original], unownedLast: true)
+    defer { h.stop() }
+    let a = h.subjects[0], b = h.subjects[1]
+    try "func value() -> Int { 2 }".write(to: a, atomically: true, encoding: .utf8)
+    try "func other() -> Int { 2 }".write(to: b, atomically: true, encoding: .utf8)
+    guard case .rejected(let error) = await h.coordinator.handle(changes: [a, b]) else {
+        Issue.record("the mixed save escaped classification")
+        return
+    }
+    #expect(error.recovery == .configure)
+    guard case .rejected(let blocked) = await h.coordinator.handle(change: a) else {
+        Issue.record("the owned file bypassed the blocker")
+        return
+    }
+    #expect(blocked.reason.contains(b.lastPathComponent))
+    try original.write(to: b, atomically: true, encoding: .utf8)
+    guard case .applied = await h.coordinator.handle(change: b) else {
+        Issue.record("reverting the unowned file did not apply the pending edit")
+        return
+    }
+    guard case .unchanged = await h.coordinator.handle(change: a) else {
+        Issue.record("the pending edit was not committed")
+        return
+    }
 }
