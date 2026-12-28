@@ -35,14 +35,18 @@ public struct BuildContext: Codable, Sendable {
         public let module: String?
         public let compilerFlags: [String]?
         public let isTest: Bool?
+        /// The target's `OTHER_CFLAGS`, which its Clang compiles read and its
+        /// Swift compile does not.
+        public let otherCFlags: [String]?
 
         public init(directory: String, productName: String? = nil, module: String? = nil,
-                    compilerFlags: [String]? = nil, isTest: Bool? = nil) {
+                    compilerFlags: [String]? = nil, isTest: Bool? = nil, otherCFlags: [String]? = nil) {
             self.directory = directory
             self.productName = productName
             self.module = module
             self.compilerFlags = compilerFlags
             self.isTest = isTest
+            self.otherCFlags = otherCFlags
         }
     }
 

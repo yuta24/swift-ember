@@ -16,7 +16,8 @@ extension XcodeProject {
                   seenDirectories.insert(directory).inserted else { return nil }
             let isTest = isTestTarget(target["PRODUCT_TYPE"]) || target["WRAPPER_EXTENSION"] == "xctest"
             return .init(directory: directory, productName: target["PRODUCT_NAME"],
-                         module: module, compilerFlags: isTest ? nil : compilerFlags(from: target), isTest: isTest)
+                         module: module, compilerFlags: isTest ? nil : compilerFlags(from: target), isTest: isTest,
+                         otherCFlags: isTest ? nil : parseSettingList(target["OTHER_CFLAGS"]))
         }
 
         // xcodebuild reports scheme entries. The build action environment

@@ -225,7 +225,12 @@ usually needs nothing extra. A patch imports the module, and with it the
 bridging header and any C modules, so swift-ember passes the target's header
 maps, `HEADER_SEARCH_PATHS`, `USER_HEADER_SEARCH_PATHS` and
 `GCC_PREPROCESSOR_DEFINITIONS` to the patch's Clang importer, and finds a local
-package's own `module.modulemap` when a patch asks for it. Not covered yet:
+package's own `module.modulemap` when a patch asks for it. When a header or
+module is still not found, the patch is compiled once more with the `-I` and
+`-fmodule-map-file` arguments Xcode gave the target's own Objective-C and C
+compiles, which is how a bridging header reaches a Swift package's public
+headers. A target with no Objective-C or C source of its own has no such
+arguments to read. Not covered yet:
 headers that are visible only through Xcode's framework-headers VFS overlay,
 local packages added to a workspace but not to the project, and the settings
 of a framework target when the watcher is started from the Scheme's Build
@@ -242,7 +247,10 @@ Keep `$(inherited)` in both settings. For a local package, put
 in the Swift target's `swiftSettings` in `Package.swift` instead. For a module
 map, replace `-I<absolute include directory>` with `-fmodule-map-file=<absolute map path>`.
 Rebuild, restart the watcher and run
-`doctor` again. A header can itself import a module, so both settings may be needed.
+`doctor` again. A header can itself import a module, so both settings may be needed;
+a Swift package's header often needs its module map as well. The `-I` and
+`-fmodule-map-file` arguments Xcode used are in the target's `*-common-args.resp`
+under `<DerivedData>/Build/Intermediates.noindex/<Project>.build/<Configuration>-<platform>/<Target>.build/Objects-normal/<arch>/`.
 
 If the app builds but a patch cannot find a header or module, swift-ember has
 missed a setting that the build used. The settings above are a workaround.
@@ -796,6 +804,7 @@ examples/CounterApp    a Simulator app built by script, flags in plain sight
 examples/XcodeApp      the same thing as a real .xcodeproj, in SwiftUI
 examples/UIKitApp      storyboards, a navigation controller, a table view
 examples/MixedApp      Objective-C, C headers, and a local package's C module
+examples/PackageHeadersApp  a bridging header reading Swift package headers
 DESIGN.md              architecture and the measurements behind it
 PRD.md                 scope, tiers, milestones
 ```

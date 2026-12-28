@@ -335,7 +335,7 @@ build_xcode_example() {
 # target, compiled through the watcher's own pipeline. Needs the Simulator
 # SDK, not a booted simulator. Without it, nothing checked that a patch could
 # read a bridging header or a package's own module map.
-check_xcode_patches() { ./examples/MixedApp/check.sh; }
+check_xcode_patches() { ./examples/MixedApp/check.sh && ./examples/PackageHeadersApp/check.sh; }
 
 # --- simulator -------------------------------------------------------------
 
