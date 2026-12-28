@@ -130,6 +130,12 @@ to `OTHER_SWIFT_FLAGS`. For a local package, use the Swift target's
 `swiftSettings` in `Package.swift` instead. Add
 `.unsafeFlags(["-Xcc", "-I<absolute include directory>"], .when(configuration: .debug))`
 or substitute `-fmodule-map-file=<absolute map path>` for the include flag.
+A Swift package's header can need its module map as well. swift-ember already
+retries once with the `-I` and `-fmodule-map-file` arguments in the target's
+`*-common-args.resp`, under
+`<DerivedData>/Build/Intermediates.noindex/<Project>.build/<Configuration>-<platform>/<Target>.build/Objects-normal/<arch>/`;
+the arguments a fix needs are usually there. A target with no Objective-C or C
+source has no such file.
 Rebuild, restart the watcher and check again.
 
 Adding a stored property in XcodeApp produces this block.

@@ -1,0 +1,254 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		C2000060 /* LocalHeaders */ = {isa = PBXBuildFile; productRef = C2000040 /* LocalHeaders */; };
+		C2000061 /* LocalObjCModule */ = {isa = PBXBuildFile; productRef = C2000041 /* LocalObjCModule */; };
+		C2000062 /* RemoteHeaders */ = {isa = PBXBuildFile; productRef = C2000042 /* RemoteHeaders */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		C2000001 /* PackageHeadersApp.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = PackageHeadersApp.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		C2000020 /* Ember.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; name = Ember.xcconfig; path = ../../integrations/xcode/Ember.xcconfig; sourceTree = "<group>"; };
+		C2000030 /* LocalKit */ = {isa = PBXFileReference; lastKnownFileType = folder; path = LocalKit; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFileSystemSynchronizedRootGroup section */
+		C2000002 /* Sources */ = {isa = PBXFileSystemSynchronizedRootGroup; path = Sources; sourceTree = "<group>"; };
+/* End PBXFileSystemSynchronizedRootGroup section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		C2000003 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				C2000060 /* LocalHeaders */,
+				C2000061 /* LocalObjCModule */,
+				C2000062 /* RemoteHeaders */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		C2000004 = {
+			isa = PBXGroup;
+			children = (
+				C2000020 /* Ember.xcconfig */,
+				C2000002 /* Sources */,
+				C2000009 /* Packages */,
+				C2000005 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		C2000009 /* Packages */ = {
+			isa = PBXGroup;
+			children = (
+				C2000030 /* LocalKit */,
+			);
+			path = Packages;
+			sourceTree = "<group>";
+		};
+		C2000005 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				C2000001 /* PackageHeadersApp.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		C2000006 /* PackageHeadersApp */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = C2000012 /* Build configuration list for PBXNativeTarget "PackageHeadersApp" */;
+			buildPhases = (
+				C2000007 /* Sources */,
+				C2000003 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			fileSystemSynchronizedGroups = (
+				C2000002 /* Sources */,
+			);
+			name = PackageHeadersApp;
+			packageProductDependencies = (
+				C2000040 /* LocalHeaders */,
+				C2000041 /* LocalObjCModule */,
+				C2000042 /* RemoteHeaders */,
+			);
+			productName = PackageHeadersApp;
+			productReference = C2000001 /* PackageHeadersApp.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		C2000008 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 2700;
+				LastUpgradeCheck = 2700;
+			};
+			buildConfigurationList = C2000011 /* Build configuration list for PBXProject "PackageHeadersApp" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = C2000004;
+			minimizedProjectReferenceProxies = 1;
+			packageReferences = (
+				C2000050 /* XCRemoteSwiftPackageReference "RemoteKit" */,
+			);
+			preferredProjectObjectVersion = 77;
+			productRefGroup = C2000005 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				C2000006 /* PackageHeadersApp */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXSourcesBuildPhase section */
+		C2000007 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		C2000013 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_TESTABILITY = YES;
+				GCC_PREPROCESSOR_DEFINITIONS = "DEBUG=1 $(inherited)";
+				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		C2000014 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+				VALIDATE_PRODUCT = YES;
+			};
+			name = Release;
+		};
+		C2000015 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = C2000020 /* Ember.xcconfig */;
+			buildSettings = {
+				CODE_SIGNING_ALLOWED = NO;
+				CODE_SIGNING_REQUIRED = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = "dev.swift-ember.PackageHeadersApp";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_OBJC_BRIDGING_HEADER = "Sources/PackageHeadersApp-Bridging-Header.h";
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Debug;
+		};
+		C2000016 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGNING_ALLOWED = NO;
+				CODE_SIGNING_REQUIRED = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = "dev.swift-ember.PackageHeadersApp";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_OBJC_BRIDGING_HEADER = "Sources/PackageHeadersApp-Bridging-Header.h";
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		C2000011 /* Build configuration list for PBXProject "PackageHeadersApp" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				C2000013 /* Debug */,
+				C2000014 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		C2000012 /* Build configuration list for PBXNativeTarget "PackageHeadersApp" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				C2000015 /* Debug */,
+				C2000016 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCRemoteSwiftPackageReference section */
+		C2000050 /* XCRemoteSwiftPackageReference "RemoteKit" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "file:///EMBER_REMOTE_KIT_REPOSITORY";
+			requirement = {
+				branch = main;
+				kind = branch;
+			};
+		};
+/* End XCRemoteSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		C2000040 /* LocalHeaders */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = LocalHeaders;
+		};
+		C2000041 /* LocalObjCModule */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = LocalObjCModule;
+		};
+		C2000042 /* RemoteHeaders */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = C2000050 /* XCRemoteSwiftPackageReference "RemoteKit" */;
+			productName = RemoteHeaders;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = C2000008 /* Project object */;
+}

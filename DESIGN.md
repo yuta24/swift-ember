@@ -489,13 +489,60 @@ configuration that section 2.3 calls for. This is a known limitation. The
 settings the diagnostic suggests are a workaround, and the README asks
 developers who need them to report it.
 
+One gap is closed by a retry rather than by a setting. A bridging header that
+reads a Swift package's public header or `@import`s a package's Clang module
+needs that package's include directory and the module map SwiftPM generated
+for it, and no build setting of the app names either. Xcode passes them to the
+target's Clang compiles in `<TARGET_TEMP_DIR>/Objects-normal/<arch>/<hash>-common-args.resp`,
+and gives the Swift compile the same `-Xcc -I` and `-Xcc -fmodule-map-file`
+(measured with Xcode 27.3's build log). So:
+
+-   **When:** only after a compile whose error lines say `'X.h' file not found`
+    or `module 'X' not found` (which is how a bridging header fails to import
+    for this reason), and at most once per compile. "missing required module"
+    keeps its own map search; both can apply to the same compile.
+-   **What:** every `-I` and `-fmodule-map-file` with an absolute path in that
+    file, in its order, as `-Xcc` pairs after the arguments already given.
+    Read from the patched module's own target only (none when several
+    non-test targets have that module name), in the running build's
+    `TARGET_TEMP_DIR` (so its configuration and platform) and architecture.
+-   **Not passed:** an argument already passed; the `-I` and
+    `-fmodule-map-file` written in the target's `OTHER_CFLAGS`, which the file
+    also holds and Xcode does not give Swift (passing a Clang-only map once
+    made a patch fail with a redefined module); and everything else in the file,
+    such as `-D`, `-iquote`, `-F` and `-ivfsoverlay`.
+-   **Several files:** Xcode writes one per language the target compiles (C,
+    Objective-C, Objective-C++), differing in flags such as `-fobjc-arc` and
+    `-fno-cxx-modules` but, as measured with Xcode 27.3, not in these
+    arguments. They count as one when the `-I` and `-fmodule-map-file`
+    taken from each are the same, in the same order; the order is the search
+    order, so a different one is not the same. No file, or files that differ
+    there: no retry, and the diagnostic below says where the file is.
+-   **Result:** if the retry still fails on the C side --- a missing header or
+    module, "redefinition of module", "could not build module", "failed to
+    import bridging header", any error in a header or module map, or no
+    error located in a `.swift` file at all (`<unknown>:0: error:`, a bare
+    `error:`), which the added arguments may have caused --- the first failure and its advice
+    are reported. If it gets past the headers and only an error in the
+    patched Swift source is left, that error is reported. Nothing is
+    remembered: every save starts from the usual arguments, so a project that
+    needs the retry compiles twice per save (about 0.47 s rather than 0.36 s
+    per save on `examples/PackageHeadersApp`).
+
+Limits of the retry: a target with no Objective-C or C source of its own (only
+a bridging header) has no such file and gets the advice only. A project with
+two modules of the same name is not told apart: the file's maps are passed as
+written, so such a patch can fail, or rarely read different headers than the
+build did.
+
 Not covered, and reported as a configuration problem when it matters:
 
 -   the product-headers VFS overlay (`-ivfsoverlay .../all-product-headers.yaml`,
     whose directory name contains a hash), so headers another framework target
     exposes through it are not found;
 -   the `DerivedSources` include paths, and the `-Xcc` arguments a package
-    dependency contributes other than its module map;
+    dependency contributes other than its module map, except what the retry
+    above adds;
 -   local packages added only to a workspace and not to the project, unless
     the dependency graph names their map;
 -   a framework target's own settings when the watcher is started by the

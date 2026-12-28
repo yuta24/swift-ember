@@ -143,10 +143,17 @@ public struct PatchCompiler: Sendable {
     /// compile, but `-showBuildSettings` for the application does not report
     /// it. Resolve only the modules the compiler asks for and retry; adding
     /// every map in DerivedData can introduce duplicate modules.
+    ///
+    /// A header or Clang module that is not found at all, typically a Swift
+    /// package's public header read by the bridging header, gets one more
+    /// compile with the target's own `common-args.resp` arguments
+    /// (`targetHeaderArguments`). Nothing is remembered between saves.
     private func compile(_ initialArguments: [String], module unit: String, subject: String) throws {
         var arguments = initialArguments
         var added: [String: URL] = [:]
         var searched: [String: ModuleMapSearch] = [:]
+        var retried = false
+        var firstFailure: String?
 
         while true {
             let result = try Subprocess.run(context.swiftCompilerPath, arguments: arguments)
@@ -167,18 +174,136 @@ public struct PatchCompiler: Sendable {
             }
             if progressed { continue }
 
-            if let explanation = Self.explain(result.combinedOutput) {
+            if !retried, Self.lacksHeaderOrModule(result.combinedOutput) {
+                retried = true
+                let extra = targetHeaderArguments(for: unit, excluding: arguments)
+                if !extra.isEmpty {
+                    firstFailure = result.combinedOutput
+                    arguments += extra
+                    continue
+                }
+            }
+            // A retry that still fails on the C side, which the added
+            // arguments may have caused, reports the setup the developer has;
+            // one that got past the headers reports what is left.
+            let failure = firstFailure.flatMap { Self.failsOnClangSide(result.combinedOutput) ? $0 : nil }
+                ?? result.combinedOutput
+
+            if let explanation = Self.explain(failure) {
                 throw EmberError(stage: .compile, subject: subject,
                                   reason: explanation, recovery: .rebuild)
             }
-            let output = trim(result.combinedOutput)
-            if let setup = Self.explainSetup(result.combinedOutput, searched: searched) {
+            let output = trim(failure)
+            if let setup = Self.explainSetup(failure, searched: searched) {
                 throw EmberError(stage: .compile, subject: subject,
                                   reason: output + "\n\n" + setup, recovery: .configure)
             }
             throw EmberError(stage: .compile, subject: subject,
                               reason: output, recovery: .editAndRetry)
         }
+    }
+
+    /// Whether an error line says a header or a Clang module was not found.
+    static func lacksHeaderOrModule(_ output: String) -> Bool {
+        errorMessages(in: output).contains { missingHeader(inMessage: $0) != nil || missingModule(inMessage: $0) != nil }
+    }
+
+    /// Whether a failure is not in the patched Swift source: a missing header
+    /// or module, a module or bridging header that could not be built or
+    /// imported, an error located outside a `.swift` file, or no error located
+    /// in one at all (`<unknown>:0: error:`, a bare `error:`, `clang: error:`).
+    static func failsOnClangSide(_ output: String) -> Bool {
+        if lacksHeaderOrModule(output) { return true }
+        let prefixes = ["failed to import bridging header", "redefinition of module", "could not build "]
+        var inSwift = false
+        for line in output.split(whereSeparator: \.isNewline) {
+            guard let message = errorMessage(line) else { continue }
+            if prefixes.contains(where: message.hasPrefix) { return true }
+            let location = line.dropLast(message.count)
+            guard location != "error: ", location != "fatal error: " else { continue }
+            // `path:line:col: error: `, cut from the end: a path can contain ':'.
+            let path = String(location).replacingOccurrences(
+                of: #"(:\d+)+: (fatal )?error: $"#, with: "", options: .regularExpression)
+            if path.hasSuffix(".swift") { inSwift = true } else if path != "<unknown>" { return true }
+        }
+        return !inSwift
+    }
+
+    /// The `-I` and `-fmodule-map-file` arguments of the `common-args.resp`
+    /// Xcode wrote for the Clang compiles of `unit`'s own target, in this
+    /// build's TARGET_TEMP_DIR and architecture, as `-Xcc` pairs in the
+    /// file's order. Left out: arguments already passed, and those written in
+    /// `OTHER_CFLAGS`, which Xcode gives Clang but not Swift. Empty when
+    /// there is no such file, several that differ, or several targets of
+    /// that module name.
+    func targetHeaderArguments(for unit: String, excluding passed: [String]) -> [String] {
+        let targets = context.xcodeSourceTargets?.filter { $0.module == unit && $0.isTest != true } ?? []
+        guard targets.count == 1, let target = targets.first else { return [] }
+        let objects = URL(fileURLWithPath: target.directory)
+            .appendingPathComponent("Objects-normal/\(context.targetTriple.prefix { $0 != "-" })")
+        return Self.headerArguments(in: objects, otherCFlags: target.otherCFlags ?? [], excluding: passed)
+    }
+
+    static func headerArguments(in objects: URL, otherCFlags: [String], excluding passed: [String]) -> [String] {
+        let files = ((try? FileManager.default.contentsOfDirectory(at: objects, includingPropertiesForKeys: nil)) ?? [])
+            .filter { $0.lastPathComponent.hasSuffix("-common-args.resp") }
+        // Xcode writes one file per language (C, Objective-C, Objective-C++);
+        // they differ in flags such as -fobjc-arc, not in these.
+        let lists = Set(files.compactMap { (try? String(contentsOf: $0, encoding: .utf8)).map { headerFlags(responseFileArguments($0)) } })
+        guard lists.count == 1, let found = lists.first else { return [] }
+        var excluded = Set(headerFlags(otherCFlags) + headerFlags(passed.filter { $0 != "-Xcc" }))
+        var flags: [String] = []
+        for flag in found where excluded.insert(flag).inserted {
+            flags += ["-Xcc", flag]
+        }
+        return flags
+    }
+
+    /// `-I<dir>`, `-I <dir>` and `-fmodule-map-file=<map>` with absolute
+    /// paths, each as one argument. Everything else is dropped.
+    static func headerFlags(_ arguments: [String]) -> [String] {
+        var flags: [String] = []
+        var index = 0
+        while index < arguments.count {
+            var flag = arguments[index]
+            if flag == "-I", index + 1 < arguments.count {
+                index += 1
+                flag += arguments[index]
+            }
+            index += 1
+            if flag.hasPrefix("-I/") || flag.hasPrefix("-fmodule-map-file=/") { flags.append(flag) }
+        }
+        return flags
+    }
+
+    /// Splits a response file as clang does (checked with `clang -### @file`):
+    /// only space, tab, CR and LF separate arguments, quotes group them, and a
+    /// backslash takes the next character as it is, inside quotes too.
+    static func responseFileArguments(_ text: String) -> [String] {
+        var arguments: [String] = []
+        var current: String.UnicodeScalarView?
+        var quote: Unicode.Scalar?
+        var scalars = text.unicodeScalars.makeIterator()
+        while let scalar = scalars.next() {
+            if quote == nil, " \t\r\n".unicodeScalars.contains(scalar) {
+                if let argument = current { arguments.append(String(argument)) }
+                current = nil
+                continue
+            }
+            var argument = current ?? String.UnicodeScalarView()
+            if scalar == "\\" {
+                if let next = scalars.next() { argument.append(next) }
+            } else if scalar == quote {
+                quote = nil
+            } else if quote == nil, scalar == "'" || scalar == "\"" {
+                quote = scalar
+            } else {
+                argument.append(scalar)
+            }
+            current = argument
+        }
+        if let argument = current { arguments.append(String(argument)) }
+        return arguments
     }
 
     /// The modules named by "missing required module 'X'" and by its plural
@@ -561,6 +686,10 @@ public struct PatchCompiler: Sendable {
         let messages = errorMessages(in: output)
         let header = messages.lazy.compactMap(missingHeader(inMessage:)).first
         let restart = "Rebuild the app, run swift-ember doctor again and restart the watcher."
+        let argumentFile = """
+            The -I and -fmodule-map-file arguments Xcode used are in the target's *-common-args.resp, in
+            <DerivedData>/Build/Intermediates.noindex/<Project>.build/<Configuration>-<platform>/<Target>.build/Objects-normal/<arch>/
+            """
         if let header {
             return """
             For '\(header)', add the search root to the target's Debug HEADER_SEARCH_PATHS.
@@ -568,17 +697,18 @@ public struct PatchCompiler: Sendable {
             HEADER_SEARCH_PATHS = $(inherited) $(SRCROOT)/Vendor/include
             For <Foo/Bar.h> in Foo.framework, add the directory containing Foo.framework to FRAMEWORK_SEARCH_PATHS instead.
             For a local package, add .unsafeFlags(["-Xcc", "-I<absolute include directory>"], .when(configuration: .debug)) to the Swift target's swiftSettings in Package.swift instead.
+            A Swift package's header can also need its module map: OTHER_SWIFT_FLAGS = $(inherited) -Xcc -fmodule-map-file=<map>
+            \(argumentFile)
             \(restart)
             If the import still fails, report it at \(issueURL) with the header directory.
             """
         }
-        for message in messages where message.hasPrefix("module '") && message.hasSuffix("' not found") {
-            let module = message.dropFirst("module '".count).dropLast("' not found".count)
-            guard !module.isEmpty, !module.contains("'") else { continue }
+        if let module = messages.lazy.compactMap(missingModule(inMessage:)).first {
             return """
             For module '\(module)', add the path to its module map to the target's Debug flags. For example,
             OTHER_SWIFT_FLAGS = $(inherited) -Xcc -fmodule-map-file=<path/to/\(module).modulemap>
             For a local package, add .unsafeFlags(["-Xcc", "-fmodule-map-file=<absolute map path>"], .when(configuration: .debug)) to the Swift target's swiftSettings in Package.swift instead.
+            \(argumentFile)
             \(restart)
             """
         }
@@ -640,6 +770,12 @@ public struct PatchCompiler: Sendable {
     /// The name in clang's "'Name.h' file not found", read from error lines.
     static func missingHeader(in output: String) -> String? {
         errorMessages(in: output).lazy.compactMap(missingHeader(inMessage:)).first
+    }
+
+    private static func missingModule(inMessage message: String) -> String? {
+        guard message.hasPrefix("module '"), message.hasSuffix("' not found") else { return nil }
+        let module = message.dropFirst("module '".count).dropLast("' not found".count)
+        return module.isEmpty || module.contains("'") ? nil : String(module)
     }
 
     private static func missingHeader(inMessage message: String) -> String? {
