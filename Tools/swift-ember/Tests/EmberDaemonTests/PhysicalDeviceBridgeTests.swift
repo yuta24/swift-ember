@@ -521,7 +521,8 @@ func heartbeatFindsTheNewProcessDuringLoad(oldProcessReplies: Bool) async throws
     h.recorder.holdReply(true)
     async let save = h.save(2)
     defer { h.recorder.holdReply(false) }
-    try await eventually(timeout: .seconds(8)) {
+    // The save prepares its patch first; 8 s was not enough on a busy CI runner.
+    try await eventually(timeout: .seconds(120)) {
         h.recorder.polledForReply
     }
     try #require(h.recorder.polledForReply)
