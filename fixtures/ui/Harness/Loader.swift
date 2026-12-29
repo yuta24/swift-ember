@@ -36,6 +36,13 @@ public enum UIHarness {
             encoding: .utf8)
     }
 
+    public static func recordLoadError(_ message: String) {
+        try? message.write(
+            to: documents.appendingPathComponent("load-error"),
+            atomically: true,
+            encoding: .utf8)
+    }
+
     /// Polls the inbox the runner delivers into and loads anything new, the
     /// way the real runtime does.
     public static func loadPatches() async {
@@ -51,6 +58,14 @@ public enum UIHarness {
                 NSLog("UIFIXTURE loading \(name)")
                 if dlopen(path, RTLD_NOW) != nil {
                     recordRegistered(RegisteredReplacements.count(inImageAt: path))
+                } else {
+                    let message: String
+                    if let error = dlerror() {
+                        message = String(cString: error)
+                    } else {
+                        message = "dlopen failed"
+                    }
+                    recordLoadError("\(name): \(message)")
                 }
             }
         }

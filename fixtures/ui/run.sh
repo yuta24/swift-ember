@@ -189,9 +189,23 @@ for dir in "$ROOT"/Cases/*/; do
             rendered_before="$(cat "$data/Documents/rendered" 2>/dev/null || echo "")"
         fi
         if [ -z "$verdict" ]; then
-            mkdir -p "$data/Documents/Patches"
-            cp "$out/Patch.dylib" "$data/Documents/Patches/Patch.dylib"
-
+            patches_dir="$data/Documents/Patches"
+            staged_patch="$patches_dir/Patch.dylib.tmp"
+            target_patch="$patches_dir/Patch.dylib"
+            delivery_output=""
+            # Stage under a non-.dylib name in the same directory and rename
+            # into place so the polling loop never dlopens a half-copied image.
+            if ! delivery_output="$(mkdir -p "$patches_dir" 2>&1)"; then
+                verdict=FAIL; detail="patch directory creation failed: ${delivery_output:-no diagnostic}"
+            elif ! delivery_output="$(cp "$out/Patch.dylib" "$staged_patch" 2>&1)"; then
+                rm -f "$staged_patch" > /dev/null 2>&1
+                verdict=FAIL; detail="patch copy failed: ${delivery_output:-no diagnostic}"
+            elif ! delivery_output="$(mv -f "$staged_patch" "$target_patch" 2>&1)"; then
+                rm -f "$staged_patch" > /dev/null 2>&1
+                verdict=FAIL; detail="patch move failed: ${delivery_output:-no diagnostic}"
+            fi
+        fi
+        if [ -z "$verdict" ]; then
             # Sampled twice *after* the patch, not once against a reading from
             # before it. A crashing case still beats a few times between the
             # patch landing and the abort, so a single comparison against the
@@ -202,6 +216,10 @@ for dir in "$ROOT"/Cases/*/; do
             after="$(cat "$data/Documents/heartbeat" 2>/dev/null || echo "")"
             rendered_after="$(cat "$data/Documents/rendered" 2>/dev/null || echo "")"
             registered="$(cat "$data/Documents/registered" 2>/dev/null || echo "")"
+            load_error=""
+            if [ -f "$data/Documents/load-error" ]; then
+                load_error="$(awk 'NF { $1 = $1; printf "%s%s", (n++ ? " " : ""), $0 }' "$data/Documents/load-error" 2>/dev/null || echo "")"
+            fi
 
             # The heartbeat, not the process list: a process that had already
             # aborted was still listed by launchctl, which would have let a
@@ -240,7 +258,17 @@ for dir in "$ROOT"/Cases/*/; do
                 fi
             fi
 
-            [ "$verdict" = PASS ] && detail="$detail, rendered '${rendered_before:-none}' -> '${rendered_after:-none}', registered ${registered:-none}"
+            # Cases that check neither registered replacements nor rendered
+            # output would still pass on heartbeat alone when dlopen failed.
+            if [ -n "$load_error" ]; then
+                if [ "$verdict" = PASS ]; then
+                    verdict=FAIL
+                    detail="the patch did not load"
+                fi
+                detail="$detail, load error: $load_error"
+            elif [ "$verdict" = PASS ]; then
+                detail="$detail, rendered '${rendered_before:-none}' -> '${rendered_after:-none}', registered ${registered:-none}"
+            fi
         fi
         xcrun simctl terminate booted "$BUNDLE_ID" > /dev/null 2>&1
     fi

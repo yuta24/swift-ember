@@ -17,6 +17,11 @@ private func loadEmberPatches() async {
         let loaded = Ember.loadPendingPatches()
         guard !loaded.isEmpty else { continue }
 
+        let failures = loaded.filter { !$0.hasSuffix(": loaded") }
+        if !failures.isEmpty {
+            UIHarness.recordLoadError(failures.joined(separator: "; "))
+        }
+
         let inbox = UIHarness.documents.appendingPathComponent("Patches", isDirectory: true)
         let names = (try? FileManager.default.contentsOfDirectory(atPath: inbox.path)) ?? []
         for name in names.sorted() where name.hasSuffix(".dylib") {
