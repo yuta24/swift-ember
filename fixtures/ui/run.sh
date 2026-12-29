@@ -23,7 +23,9 @@ ROOT="$(cd "$(dirname "$0")" && pwd)"
 BUILD="${BUILD_DIR:-$ROOT/.build}"
 MODULE=Fixture
 BUNDLE_ID=dev.swift-ember.UIFixture
-STARTUP_TIMEOUT_SECONDS=15
+# Generous because a busy CI machine once took longer than 15 s to launch the
+# app. The wait ends at the first heartbeat, so a normal run is no slower.
+STARTUP_TIMEOUT_SECONDS=60
 
 # Deployment selects the eraser. Below iOS 26, `some View` erases to AnyView.
 # For cases that need DebugReplaceableView, MIN_DEPLOY sets the build floor.
