@@ -172,20 +172,34 @@ func eachOutcomeHasItsOwnExitCode(type: String, extra: String, outcome: String, 
     try file.event(1, "started")
     try file.event(2, "connected")
     let state = Box(Wait.Probe(watcher: Wait.Watcher(pid: 100, events: file.url), changing: false))
+    let probes = DispatchSemaphore(value: 0)
+    // Each step waits for `wait` to have read the one before, not for a time a
+    // busy machine can miss. A poll probes and then reads, so the poll that
+    // starts second from now follows one that saw everything done so far.
+    @Sendable func waitUntilRead() throws {
+        while probes.wait(timeout: .now()) == .success {}
+        for _ in 0..<2 where probes.wait(timeout: .now() + 5) == .timedOut {
+            throw CocoaError(.userCancelled)
+        }
+    }
     let restart = concurrently {
-        Thread.sleep(forTimeInterval: 0.1)
+        try waitUntilRead()
         try file.event(3, "stopped")
-        Thread.sleep(forTimeInterval: 0.05)
+        try waitUntilRead()
         state.set(Wait.Probe(watcher: nil, changing: true))
+        try waitUntilRead()
         try file.replace()
         // Written before the new record exists, and numbered from 1.
         try file.event(1, "started", watcher: 101)
-        Thread.sleep(forTimeInterval: 0.1)
+        try waitUntilRead()
         state.set(Wait.Probe(watcher: Wait.Watcher(pid: 101, events: file.url), changing: false))
         try file.event(2, "connected", watcher: 101)
         try file.event(3, "reloaded", #","generation":1"#, watcher: 101)
     }
-    let (code, doc) = try wait(file, after: EventCursor(pid: 100, seq: 2)) { state.get() }
+    let (code, doc) = try wait(file, after: EventCursor(pid: 100, seq: 2)) {
+        probes.signal()
+        return state.get()
+    }
     try restart()
     #expect(code == 0)
     #expect(doc["outcome"] as? String == "reloaded")
