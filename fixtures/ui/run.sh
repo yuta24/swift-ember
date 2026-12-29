@@ -258,10 +258,16 @@ for dir in "$ROOT"/Cases/*/; do
                 fi
             fi
 
-            if [ "$verdict" = PASS ]; then
-                detail="$detail, rendered '${rendered_before:-none}' -> '${rendered_after:-none}', registered ${registered:-none}"
-            elif [ -n "$load_error" ]; then
+            # Cases that check neither registered replacements nor rendered
+            # output would still pass on heartbeat alone when dlopen failed.
+            if [ -n "$load_error" ]; then
+                if [ "$verdict" = PASS ]; then
+                    verdict=FAIL
+                    detail="the patch did not load"
+                fi
                 detail="$detail, load error: $load_error"
+            elif [ "$verdict" = PASS ]; then
+                detail="$detail, rendered '${rendered_before:-none}' -> '${rendered_after:-none}', registered ${registered:-none}"
             fi
         fi
         xcrun simctl terminate booted "$BUNDLE_ID" > /dev/null 2>&1
